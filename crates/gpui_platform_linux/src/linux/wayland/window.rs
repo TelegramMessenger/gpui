@@ -35,7 +35,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
 use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{
-    display::WaylandDisplay, serial::SerialKind, toplevel_icon::set_toplevel_icon,
+    client::content_hint, display::WaylandDisplay, serial::SerialKind,
+    toplevel_icon::set_toplevel_icon,
 };
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, RenderOutcome, Renderer, RendererContext,
@@ -114,23 +115,6 @@ fn clamp_wayland_min_size(size: Size<Pixels>) -> (i32, i32) {
         }
     };
     (clamp(size.width), clamp(size.height))
-}
-
-/// What an input method or an on-screen keyboard may do with the text of a field.
-fn content_hint(configuration: &gpui::TextInputConfiguration) -> ContentHint {
-    let mut hint = match configuration.autocapitalize {
-        gpui::Autocapitalize::None => ContentHint::None,
-        gpui::Autocapitalize::Words => ContentHint::Titlecase,
-        gpui::Autocapitalize::Sentences => ContentHint::AutoCapitalization,
-        gpui::Autocapitalize::Characters => ContentHint::Uppercase,
-    };
-    if configuration.suggestions {
-        hint |= ContentHint::Completion | ContentHint::Spellcheck;
-    }
-    if configuration.autocorrect {
-        hint |= ContentHint::Spellcheck;
-    }
-    hint
 }
 
 pub(super) struct WaylandWindowState {

@@ -1953,6 +1953,49 @@ mod tests {
     }
 
     #[test]
+    fn profiler_retains_the_five_longest_polls() {
+        let mut timings = ThreadTimings::new(None, std::thread::current().id());
+        let mut start = Instant::now() + Duration::from_millis(500);
+        let location = std::panic::Location::caller();
+        // The task with the shortest poll was waiting the longest before polling.
+        for (wait, poll) in [(500, 1), (400, 2), (300, 3), (200, 4), (100, 5), (0, 6)] {
+            let spawned = start - Duration::from_millis(wait);
+            timings.update_running_task(SpawnTime::new(spawned), location, start);
+            start += Duration::from_millis(poll);
+            timings.save_task_timing(YieldTime(start));
+        }
+        let mut polls = timings.stats.longest_poll_times.map(|t| t.poll_duration());
+        polls.sort_unstable();
+        assert_eq!(polls, [2, 3, 4, 5, 6].map(Duration::from_millis));
+        let source = format!("{}:{}", location.file(), location.line());
+        let report = timings.stats.to_string();
+        assert_eq!(
+            report
+                .lines()
+                .filter(|line| line.ends_with(&source))
+                .count(),
+            10
+        );
+    }
+
+    #[test]
+    fn profiler_retains_the_five_longest_actions() {
+        let mut stats = ActionStatistics::default();
+        let mut start = Instant::now();
+        for ms in [100, 1, 4, 3, 2, 5, 110] {
+            stats.update_running_action("example", start);
+            start += Duration::from_millis(ms);
+            stats.save_action_timing(start);
+        }
+        let durations = stats
+            .longest_runtimes(false)
+            .map(|action| action.runtime())
+            .sorted()
+            .collect_vec();
+        assert_eq!(durations, [3, 4, 5, 100, 110].map(Duration::from_millis));
+    }
+
+    #[test]
     fn spawn_blocking_retains_traces_and_runtime_but_not_slow_polls() {
         let _guard = TraceTestGuard::new();
         let _trace = trace_scope();

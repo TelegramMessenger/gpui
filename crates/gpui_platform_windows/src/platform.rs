@@ -65,7 +65,7 @@ use crate::messages::{
 };
 use crate::system_notifications::SystemNotificationState;
 use crate::util::{OleApartment, get_window_long, load_cursor, set_window_long, system_appearance};
-use crate::vsync::VSyncProvider;
+use crate::vsync::{FrameClock, VSyncProvider, slow_displays};
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
 use crate::wrapper::SafeHwnd;
@@ -78,7 +78,7 @@ const MAX_PAINT_DELAY: Duration = Duration::from_millis(10);
 const FILES_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// How long foreground tasks run before the UI thread returns to native messages.
-const FOREGROUND_BUDGET: Duration = Duration::from_millis(10);
+const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(10);
 
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
@@ -146,9 +146,30 @@ struct WindowsPlatformState {
     current_cursor: Cell<(CursorStyle, HCURSOR)>,
     cursor_visible: Cell<bool>,
     graphics: RefCell<Option<WindowGraphics>>,
-    vsync: RefCell<Option<Arc<VsyncWorker>>>,
+    vsync: RefCell<Option<VsyncWorkers>>,
     power_mode: Cell<PowerMode>,
     effective_power: RefCell<Option<(power::Registration, Task<()>)>>,
+}
+
+type DeviceCheck = Arc<Mutex<dyn FnMut() -> Result<()> + Send>>;
+
+/// The vsync workers of a graphics session.
+struct VsyncWorkers {
+    compositor: Arc<VsyncWorker>,
+    /// One worker for each display slower than the compositor.
+    slow_displays: SmallVec<[Arc<VsyncWorker>; 2]>,
+    check_device: DeviceCheck,
+}
+
+impl VsyncWorkers {
+    fn iter(&self) -> impl Iterator<Item = &Arc<VsyncWorker>> {
+        let Self {
+            compositor,
+            slow_displays,
+            check_device: _,
+        } = self;
+        std::iter::once(compositor).chain(slow_displays)
+    }
 }
 
 impl WindowsPlatformState {
@@ -365,7 +386,11 @@ impl WindowsPlatform {
     #[cfg(test)]
     pub(crate) fn install_vsync_for_test(&self) -> Arc<VsyncWorker> {
         let worker = Arc::new(VsyncWorker::default());
-        self.inner.replace_vsync(Some(worker.clone()));
+        self.inner.replace_vsync(Some(VsyncWorkers {
+            compositor: worker.clone(),
+            slow_displays: SmallVec::new(),
+            check_device: Arc::new(Mutex::new(|| Ok(()))),
+        }));
         worker
     }
 
@@ -476,7 +501,7 @@ impl WindowsPlatform {
             }
         });
         *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
-        self.begin_vsync_thread(device_monitor);
+        self.inner.begin_vsync(Arc::new(Mutex::new(device_monitor)));
         self.watch_display_status();
         self.watch_session_lock();
         Ok(())
@@ -558,40 +583,6 @@ impl WindowsPlatform {
     fn detach_gpu(&self) {
         self.inner.replace_vsync(None);
         self.inner.state.graphics.borrow_mut().take();
-    }
-
-    fn begin_vsync_thread(&self, device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
-        let worker = Arc::new(VsyncWorker::default());
-        self.inner.replace_vsync(Some(worker.clone()));
-        let refresh_dirty = self.inner.vsync_refresh_dirty.clone();
-        refresh_dirty.store(false, Ordering::Release);
-        let all_windows = self.inner.windows.vsync_windows();
-        let refresh_windows = all_windows.clone();
-
-        self.foreground_executor
-            .background_executor()
-            .dedicated()
-            .name("VSyncProvider")
-            .spawn(move |_| async move {
-                let mut vsync_provider = VSyncProvider::new();
-                worker.run(
-                    || {
-                        if refresh_dirty.swap(false, Ordering::AcqRel) {
-                            vsync_provider.refresh_interval();
-                            if let Some(interval) = refresh_windows
-                                .upgrade()
-                                .and_then(|windows| windows.fastest_presentable_refresh_interval())
-                            {
-                                vsync_provider.set_interval(interval);
-                            }
-                        }
-                        vsync_provider.wait_for_vsync()
-                    },
-                    device_monitor,
-                    |at, source| Some(all_windows.upgrade()?.request_frames(&worker, at, source)),
-                );
-            })
-            .detach();
     }
 }
 
@@ -722,8 +713,9 @@ impl Platform for WindowsPlatform {
         if self.inner.shutting_down.get() {
             return;
         }
+        let inner = self.inner.clone();
         self.foreground_executor()
-            .spawn(async { unsafe { PostQuitMessage(0) } })
+            .spawn(async move { inner.foreground.post_quit(0) })
             .detach();
     }
 
@@ -796,6 +788,7 @@ impl Platform for WindowsPlatform {
             log::error!("failed to restart: PowerShell is unavailable");
             return;
         };
+        let inner = self.inner.clone();
         self.foreground_executor
             .spawn(async move {
                 let mut command = restart_command(&powershell, script);
@@ -812,7 +805,7 @@ impl Platform for WindowsPlatform {
                 let restart_process = command.spawn();
 
                 match restart_process {
-                    Ok(_) => unsafe { PostQuitMessage(0) },
+                    Ok(_) => inner.foreground.post_quit(0),
                     Err(e) => log::error!("failed to spawn restart script: {:?}", e),
                 }
             })
@@ -864,11 +857,11 @@ impl Platform for WindowsPlatform {
         });
         let state = &self.inner.state;
         let graphics = state.graphics.try_borrow().ok();
-        let vsync_running = state
-            .vsync
-            .try_borrow()
-            .ok()
-            .map(|worker| worker.as_ref().is_some_and(|worker| !worker.is_stopped()));
+        let vsync_running = state.vsync.try_borrow().ok().map(|workers| {
+            workers
+                .as_ref()
+                .is_some_and(|workers| !workers.compositor.is_stopped())
+        });
         serde_json::json!({
             "registered_window_ids": registered_window_ids,
             "foreground_window_id": self.inner.windows.get(foreground)
@@ -1303,16 +1296,101 @@ impl WindowsPlatformInner {
             .unwrap_or_else(|| system_appearance().log_err().unwrap_or_default())
     }
 
-    fn replace_vsync(&self, next: Option<Arc<VsyncWorker>>) {
+    fn replace_vsync(&self, next: Option<VsyncWorkers>) {
         if let Some(previous) = self.state.vsync.replace(next) {
             // Never join here. Recovery may be sending a synchronous UI message.
-            previous.stop();
+            previous.iter().for_each(|worker| worker.stop());
         }
     }
 
+    fn begin_vsync(&self, check_device: DeviceCheck) {
+        let compositor = self.spawn_vsync_worker(
+            FrameClock::Compositor,
+            check_device.clone(),
+            VSyncProvider::compositor,
+        );
+        self.replace_vsync(Some(VsyncWorkers {
+            compositor,
+            slow_displays: SmallVec::new(),
+            check_device,
+        }));
+        self.vsync_refresh_dirty.store(false, Ordering::Release);
+        self.restart_slow_display_vsync();
+    }
+
+    /// Matches the vsync workers to the connected displays and their modes.
+    fn restart_slow_display_vsync(&self) {
+        let displays = slow_displays(WindowsDisplay::refresh_intervals());
+        let mut vsync = self.state.vsync.borrow_mut();
+        let Some(VsyncWorkers {
+            compositor: _,
+            slow_displays: workers,
+            check_device,
+        }) = vsync.as_mut()
+        else {
+            return;
+        };
+        for worker in workers.drain(..) {
+            worker.stop();
+        }
+        self.windows
+            .set_slow_displays(displays.iter().map(|display| display.id).collect());
+        workers.extend(displays.into_iter().map(|display| {
+            self.spawn_vsync_worker(
+                FrameClock::Display(display.id),
+                check_device.clone(),
+                move || VSyncProvider::for_display(display),
+            )
+        }));
+    }
+
+    fn spawn_vsync_worker(
+        &self,
+        clock: FrameClock,
+        check_device: DeviceCheck,
+        provider: impl FnOnce() -> VSyncProvider + Send + 'static,
+    ) -> Arc<VsyncWorker> {
+        let worker = Arc::new(VsyncWorker::default());
+        let windows = self.windows.vsync_windows();
+        let refresh_dirty = self.vsync_refresh_dirty.clone();
+        self.foreground
+            .executor()
+            .background_executor()
+            .dedicated()
+            .name("VSyncProvider")
+            .spawn({
+                let worker = worker.clone();
+                move |_| async move {
+                    let mut provider = provider();
+                    worker.run(
+                        || {
+                            if clock == FrameClock::Compositor
+                                && refresh_dirty.swap(false, Ordering::AcqRel)
+                            {
+                                provider.refresh_interval();
+                                if let Some(interval) = windows.upgrade().and_then(|windows| {
+                                    windows.fastest_presentable_refresh_interval()
+                                }) {
+                                    provider.set_interval(interval);
+                                }
+                            }
+                            provider.wait_for_vsync()
+                        },
+                        || (*check_device.lock())(),
+                        |at, source| {
+                            let windows = windows.upgrade()?;
+                            Some(windows.request_frames(&worker, clock, at, source))
+                        },
+                    );
+                }
+            })
+            .detach();
+        worker
+    }
+
     pub(crate) fn wake_vsync(&self) {
-        if let Some(worker) = self.state.vsync.borrow().as_ref() {
-            worker.wake();
+        if let Some(workers) = self.state.vsync.borrow().as_ref() {
+            workers.iter().for_each(|worker| worker.wake());
         }
     }
 
@@ -1420,6 +1498,7 @@ impl WindowsPlatformInner {
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_WTSSESSION_CHANGE => self.handle_session_change(wparam.0 as u32),
             WM_DISPLAYCHANGE => {
+                self.restart_slow_display_vsync();
                 self.mark_vsync_refresh();
                 self.handle_display_change()
             }
@@ -1457,7 +1536,7 @@ impl WindowsPlatformInner {
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => {
                 self.foreground
-                    .handle_wake(FOREGROUND_BUDGET, || self.pump_paint_and_input());
+                    .handle_wake(FOREGROUND_SLICE_BUDGET, || self.pump_paint_and_input());
                 Some(0)
             }
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
@@ -1492,13 +1571,14 @@ impl WindowsPlatformInner {
         // Shutdown couldn't run synchronously, since the AppCell is already borrowed.
         // Windows may terminate the application as soon as we return from this handler, but if we post a WM_QUIT message now,
         // we may get to gracefully shut down the app before we're terminated by the OS.
-        unsafe { PostQuitMessage(0) };
+        self.foreground.post_quit(0);
         Some(0)
     }
 
     fn dispatch_next_message(&self, max_paint_delay: Duration) -> bool {
         self.foreground
-            .recover_lost_wake(FOREGROUND_BUDGET, || self.pump_paint_and_input());
+            .recover_lost_wake(FOREGROUND_SLICE_BUDGET, || self.pump_paint_and_input());
+        self.foreground.repeat_quit();
         let mut msg = MSG::default();
         if self.take_overdue_paint(&mut msg, max_paint_delay) {
             // PeekMessageW can return WM_QUIT even with a WM_PAINT filter.
@@ -1566,6 +1646,7 @@ impl WindowsPlatformInner {
     fn shutdown(&self) {
         self.shutting_down.set(true);
         self.state.callbacks.quit.with(|callback| callback());
+        self.foreground.resume_after_quit();
 
         // A native dialog can synchronously message its owner while cancelling.
         // Keep servicing those messages until the foreground tasks destroy their HWNDs.
@@ -1574,7 +1655,9 @@ impl WindowsPlatformInner {
                 return;
             };
             while !task.is_ready() {
-                self.dispatch_next_message(MAX_PAINT_DELAY);
+                if !self.dispatch_next_message(MAX_PAINT_DELAY) {
+                    self.foreground.resume_after_quit();
+                }
             }
         }
     }
@@ -1597,8 +1680,7 @@ impl WindowsPlatformInner {
         // before draining input and returning to the main loop.
         if peek(&mut msg, PM_QS_PAINT) {
             if msg.message == WM_QUIT {
-                // SAFETY: Re-post WM_QUIT so the main message loop exits with the same status.
-                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                self.foreground.post_quit(msg.wParam.0 as i32);
                 return false;
             }
             self.dispatch_message(&msg);
@@ -1606,8 +1688,7 @@ impl WindowsPlatformInner {
         let mut last_message = 0;
         while peek(&mut msg, PM_QS_INPUT) {
             if msg.message == WM_QUIT {
-                // SAFETY: Re-post WM_QUIT so the main message loop exits with the same status.
-                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                self.foreground.post_quit(msg.wParam.0 as i32);
                 return false;
             }
             self.dispatch_message(&msg);
@@ -1622,7 +1703,7 @@ impl WindowsPlatformInner {
     }
 
     pub(crate) fn drain_during_resize(&self) {
-        self.foreground.drain_during_resize(FOREGROUND_BUDGET);
+        self.foreground.drain_during_resize(FOREGROUND_SLICE_BUDGET);
     }
 
     fn handle_dock_action_event(&self, action_idx: usize) -> Option<isize> {
@@ -2486,6 +2567,64 @@ mod tests {
         Ok(())
     }
 
+    /// A native modal loop has to post `WM_QUIT` again when it ends, but not all of them do.
+    #[test]
+    fn quit_survives_a_native_loop_that_swallows_it() -> anyhow::Result<()> {
+        use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                MSG, PM_REMOVE, PeekMessageW, PostMessageW, WM_NULL, WM_QUIT,
+            },
+        };
+
+        let take_quit = || {
+            let mut msg = MSG::default();
+            // SAFETY: Only removes messages of this test's own thread.
+            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                if msg.message == WM_QUIT {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        platform
+            .foreground_executor
+            .spawn(poll_fn(|cx| {
+                cx.waker().wake_by_ref();
+                Poll::<()>::Pending
+            }))
+            .detach();
+        gpui::Platform::quit(&platform);
+        let quit_ran = Rc::new(Cell::new(false));
+        platform
+            .foreground_executor
+            .spawn({
+                let quit_ran = quit_ran.clone();
+                async move { quit_ran.set(true) }
+            })
+            .detach();
+        while !quit_ran.get() {
+            anyhow::ensure!(
+                platform.inner.dispatch_next_message(super::MAX_PAINT_DELAY),
+                "quit too early"
+            );
+        }
+        anyhow::ensure!(take_quit(), "quitting didn't post WM_QUIT");
+
+        // Gives the message loop something to return with, even if it has lost the quit.
+        // SAFETY: The message targets this thread's live platform window and carries no payload.
+        unsafe { PostMessageW(Some(platform.handle), WM_NULL, WPARAM(0), LPARAM(0)) }?;
+        anyhow::ensure!(
+            platform.inner.dispatch_next_message(super::MAX_PAINT_DELAY),
+            "quit too early"
+        );
+        anyhow::ensure!(take_quit(), "the message loop lost the quit");
+        Ok(())
+    }
+
     #[test]
     fn moving_a_window_leaves_queued_work_for_later() -> anyhow::Result<()> {
         use std::{cell::Cell, rc::Rc, time::Instant};
@@ -2498,7 +2637,7 @@ mod tests {
                 .foreground_executor
                 .spawn(async move {
                     let start = Instant::now();
-                    while start.elapsed() < super::FOREGROUND_BUDGET {
+                    while start.elapsed() < super::FOREGROUND_SLICE_BUDGET {
                         std::hint::spin_loop();
                     }
                     completed.set(completed.get() + 1);
@@ -2571,7 +2710,7 @@ mod tests {
 
     #[test]
     fn quitting_with_an_open_window_releases_it() -> anyhow::Result<()> {
-        use std::{cell::RefCell, rc::Rc};
+        use std::{cell::RefCell, future::poll_fn, rc::Rc, task::Poll};
 
         use anyhow::Context as _;
         use gpui::{AppContext, Application, Empty, WindowOptions};
@@ -2581,12 +2720,14 @@ mod tests {
 
         enum QuitScenario {
             OpenWindow,
+            OpenWindowAndBusyTask,
             ClosingWindowWithDialog,
         }
 
         let _desktop = WindowsPlatform::lock_desktop_for_test();
         for scenario in [
             QuitScenario::OpenWindow,
+            QuitScenario::OpenWindowAndBusyTask,
             QuitScenario::ClosingWindowWithDialog,
         ] {
             let platform = Rc::new(WindowsPlatform::for_window_tests()?);
@@ -2615,6 +2756,15 @@ mod tests {
                             anyhow::ensure!(vsync.contains(hwnd), "window missing from vsync");
                             let dialog = match scenario {
                                 QuitScenario::OpenWindow => None,
+                                QuitScenario::OpenWindowAndBusyTask => {
+                                    cx.foreground_executor()
+                                        .spawn(poll_fn(|cx| {
+                                            cx.waker().wake_by_ref();
+                                            Poll::<()>::Pending
+                                        }))
+                                        .detach();
+                                    None
+                                }
                                 QuitScenario::ClosingWindowWithDialog => {
                                     let dialog =
                                         hold_dialog_until_quit(inner.dialog_owner.clone(), cx)

@@ -7,8 +7,8 @@
 use crate::{
     Bounds, Capslock, DisplayId, DrawOutcome, ForegroundExecutor, FrameRequestSource, GpuSpecs,
     HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformWindow, Point,
-    RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowCallbacks, WindowParams, WindowVisibility,
+    RequestFrameOptions, Scene, Size, TextInputConfiguration, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowParams, WindowVisibility,
 };
 use gpui_scheduler::Instant;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle};
@@ -259,6 +259,8 @@ impl PlatformWindow for HeadlessWindow {
     fn capslock(&self) -> Capslock {
         Capslock::default()
     }
+
+    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
 
     fn activate(&self) {}
 

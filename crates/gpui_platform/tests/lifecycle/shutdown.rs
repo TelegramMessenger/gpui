@@ -22,6 +22,7 @@ enum Scenario {
     PanicWithOpenWindows,
     Headless,
     HeadlessForeground,
+    BusyQuit,
     BackgroundAwaiters,
 }
 
@@ -36,6 +37,7 @@ impl Scenario {
             Self::HeadlessForeground => {
                 "foreground_tasks_run_for_off_thread_wakes_bursts_and_idle_work"
             }
+            Self::BusyQuit => "quit_takes_effect_while_a_task_keeps_yielding",
             Self::BackgroundAwaiters => "quit_leaves_awaiters_of_foreground_tasks_pending",
         }
     }
@@ -49,6 +51,7 @@ pub(crate) fn run() {
         Scenario::PanicWithOpenWindows,
         Scenario::Headless,
         Scenario::HeadlessForeground,
+        Scenario::BusyQuit,
         Scenario::BackgroundAwaiters,
     ];
     if let Some(name) = env::var_os(CHILD) {
@@ -59,6 +62,7 @@ pub(crate) fn run() {
         let mode = match scenario {
             Scenario::Headless => return crate::headless::run_child(COMPLETED),
             Scenario::HeadlessForeground => return crate::foreground::run_child(COMPLETED),
+            Scenario::BusyQuit => return crate::busy_quit::run_child(COMPLETED),
             Scenario::BackgroundAwaiters => return crate::awaiters::run_child(COMPLETED),
             Scenario::LastWindowClosed => QuitMode::LastWindowClosed,
             Scenario::QuitWithOpenWindows
@@ -84,6 +88,7 @@ pub(crate) fn run() {
             .with_ignored_flag(match scenario {
                 Scenario::Headless
                 | Scenario::HeadlessForeground
+                | Scenario::BusyQuit
                 | Scenario::BackgroundAwaiters => false,
                 Scenario::QuitWithOpenWindows
                 | Scenario::LastWindowClosed
@@ -130,6 +135,7 @@ async fn run_child(scenario: Scenario) -> Result<(), Failed> {
         | Scenario::ExplicitQuit
         | Scenario::Headless
         | Scenario::HeadlessForeground
+        | Scenario::BusyQuit
         | Scenario::BackgroundAwaiters => (0, 1),
     };
     if output.status.code() != Some(code) || completions != expected {
@@ -191,7 +197,10 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
         }
         Scenario::QuitWithOpenWindows => (open(cx, hidden()).await, 2),
         Scenario::PanicWithOpenWindows => (open(cx, popup).await, 2),
-        Scenario::Headless | Scenario::HeadlessForeground | Scenario::BackgroundAwaiters => {
+        Scenario::Headless
+        | Scenario::HeadlessForeground
+        | Scenario::BusyQuit
+        | Scenario::BackgroundAwaiters => {
             unreachable!("runs in its own application")
         }
     };
@@ -251,7 +260,10 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
             // The panic takes the window being updated with it, and leaves the other
             // for the application to drop.
             Scenario::PanicWithOpenWindows => panic!("{PANIC}"),
-            Scenario::Headless | Scenario::HeadlessForeground | Scenario::BackgroundAwaiters => {
+            Scenario::Headless
+            | Scenario::HeadlessForeground
+            | Scenario::BusyQuit
+            | Scenario::BackgroundAwaiters => {
                 unreachable!("runs in its own application")
             }
         })

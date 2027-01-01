@@ -116,14 +116,15 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, CallbackSlot, Capslock, CursorStyle, DevicePixels,
-    ExternalContent, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels,
-    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow,
-    Point, PromisedFiles, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Size, Task,
-    TouchPhase, Touches, WindowAppearance, WindowButtonLayout, WindowKind, WindowParams, point,
-    popup::PopupOptions, px, size,
+    AnyWindowHandle, Autocapitalize, BackgroundExecutor, Bounds, CallbackSlot, Capslock,
+    CursorStyle, DevicePixels, ExternalContent, ExternalDragPayload, FileDropEvent,
+    ForegroundExecutor, GraphicalEnvironment, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay, PlatformFrameSignal, PlatformInput,
+    PlatformKeyboardLayout, PlatformWindow, Point, PromisedFiles, ScrollDelta, ScrollEvent,
+    ScrollSource, SharedString, Size, Task, TextInputConfiguration, TouchPhase, Touches,
+    WindowAppearance, WindowButtonLayout, WindowKind, WindowParams, point, popup::PopupOptions, px,
+    size,
 };
 use gpui_renderer_wgpu::CompositorGpuHint;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -221,6 +222,30 @@ fn set_ime_cursor_rectangle_after_done(
         set_ime_cursor_rectangle(text_input, ImeCursorRectangle::from(bounds));
         false
     }
+}
+
+pub(super) fn content_hint(configuration: &TextInputConfiguration) -> ContentHint {
+    let TextInputConfiguration {
+        autocorrect,
+        autocapitalize,
+        suggestions,
+        // Version 1 of the protocol can't describe the enter key.
+        input_action: _,
+    } = configuration;
+
+    let mut hint = match autocapitalize {
+        Autocapitalize::None => ContentHint::None,
+        Autocapitalize::Words => ContentHint::Titlecase,
+        Autocapitalize::Sentences => ContentHint::AutoCapitalization,
+        Autocapitalize::Characters => ContentHint::Uppercase,
+    };
+    if *autocorrect {
+        hint |= ContentHint::Spellcheck;
+    }
+    if *suggestions {
+        hint |= ContentHint::Completion | ContentHint::Spellcheck;
+    }
+    hint
 }
 
 /// Pacing for retry ticks: a fixed 60Hz interval. Retries only occur for throttled or
@@ -11138,6 +11163,54 @@ mod tests {
         assert_eq!(
             text_input.cursor_rectangles.borrow().as_slice(),
             &[(10, 20, 1, 19)]
+        );
+    }
+
+    #[test]
+    fn default_text_input_configuration_sends_no_hints() {
+        assert_eq!(
+            content_hint(&TextInputConfiguration::default()),
+            ContentHint::None
+        );
+    }
+
+    #[test]
+    fn text_input_configuration_maps_to_content_hints() {
+        for (autocapitalize, expected) in [
+            (Autocapitalize::None, ContentHint::None),
+            (Autocapitalize::Words, ContentHint::Titlecase),
+            (Autocapitalize::Sentences, ContentHint::AutoCapitalization),
+            (Autocapitalize::Characters, ContentHint::Uppercase),
+        ] {
+            let configuration = TextInputConfiguration {
+                autocapitalize,
+                ..Default::default()
+            };
+            assert_eq!(content_hint(&configuration), expected);
+        }
+
+        assert_eq!(
+            content_hint(&TextInputConfiguration {
+                autocorrect: true,
+                ..Default::default()
+            }),
+            ContentHint::Spellcheck
+        );
+        assert_eq!(
+            content_hint(&TextInputConfiguration {
+                suggestions: true,
+                ..Default::default()
+            }),
+            ContentHint::Completion | ContentHint::Spellcheck
+        );
+        assert_eq!(
+            content_hint(&TextInputConfiguration {
+                autocorrect: true,
+                autocapitalize: Autocapitalize::Sentences,
+                suggestions: true,
+                ..Default::default()
+            }),
+            ContentHint::Completion | ContentHint::Spellcheck | ContentHint::AutoCapitalization
         );
     }
 

@@ -13,9 +13,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ExternalDragPayload,
     ForegroundExecutor, InputRegion, Modifiers, Pixels, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, RequestFrameOptions, ResizeEdge, ScaledPixels,
-    Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    Scene, Size, TextInputConfiguration, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -3157,6 +3157,9 @@ impl PlatformWindow for X11Window {
             .map(|ref_cell| ref_cell.borrow().capslock)
             .unwrap_or_default()
     }
+
+    // XIM has no equivalent.
+    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
 
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
         match change {

@@ -1,7 +1,7 @@
 use gpui_util::ResultExt;
 use itertools::Itertools;
 use smallvec::SmallVec;
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 use uuid::Uuid;
 use windows::{
     Win32::{
@@ -177,6 +177,17 @@ impl WindowsDisplay {
         self
     }
 
+    /// The refresh interval of each display, if Windows reports one.
+    pub(crate) fn refresh_intervals() -> SmallVec<[(DisplayId, Option<Duration>); 4]> {
+        available_monitors()
+            .into_iter()
+            .map(|handle| {
+                let id = Self::display_id_for_monitor(handle);
+                (id, refresh_interval_for_monitor(handle))
+            })
+            .collect()
+    }
+
     pub(crate) fn physical_bounds(&self) -> Bounds<DevicePixels> {
         self.physical_bounds
     }
@@ -199,16 +210,19 @@ impl PlatformDisplay for WindowsDisplay {
         self.visible_bounds
     }
 
-    fn refresh_interval(&self) -> Option<std::time::Duration> {
-        get_monitor_info(self.handle)
-            .log_err()
-            .and_then(|info| refresh_interval_for_device(&info.szDevice))
+    fn refresh_interval(&self) -> Option<Duration> {
+        refresh_interval_for_monitor(self.handle)
     }
+}
+
+fn refresh_interval_for_monitor(monitor: HMONITOR) -> Option<Duration> {
+    let info = get_monitor_info(monitor).log_err()?;
+    refresh_interval_for_device(&info.szDevice)
 }
 
 /// The refresh rate of the monitor's current mode. With variable refresh
 /// rate, the mode's rate is the maximum.
-fn refresh_interval_for_device(device_name: &[u16; 32]) -> Option<std::time::Duration> {
+fn refresh_interval_for_device(device_name: &[u16; 32]) -> Option<Duration> {
     let mut mode = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()

@@ -4,11 +4,16 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use gpui::FrameRequestSource;
+use gpui::{DisplayId, FrameRequestSource};
 use gpui_util::ResultExt;
+use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::HWND,
-    Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
+    Graphics::{
+        Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo},
+        Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput},
+        Gdi::HMONITOR,
+    },
     System::Performance::QueryPerformanceFrequency,
 };
 
@@ -42,6 +47,41 @@ impl WaitClock for SystemWaitClock {
     }
 }
 
+/// What paces a window's frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameClock {
+    /// The compositor, which ticks at the rate of the fastest display.
+    Compositor,
+    /// The vertical blanks of a display slower than the compositor.
+    Display(DisplayId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlowDisplay {
+    pub(crate) id: DisplayId,
+    interval: Duration,
+}
+
+/// The displays that refresh too slowly to follow the compositor clock.
+/// Displays with an unknown rate follow it.
+pub(crate) fn slow_displays(
+    displays: impl IntoIterator<Item = (DisplayId, Option<Duration>)>,
+) -> SmallVec<[SlowDisplay; 2]> {
+    let displays: SmallVec<[SlowDisplay; 4]> = displays
+        .into_iter()
+        .filter_map(|(id, interval)| interval.map(|interval| SlowDisplay { id, interval }))
+        .collect();
+    let Some(fastest) = displays.iter().map(|display| display.interval).min() else {
+        return SmallVec::new();
+    };
+    // Nominally equal modes can differ slightly, such as 59.94 and 60 Hz.
+    let threshold = fastest.mul_f64(1.1);
+    displays
+        .into_iter()
+        .filter(|display| display.interval > threshold)
+        .collect()
+}
+
 pub(crate) struct VSyncProvider {
     cadence: VSyncCadence,
     clock: Box<dyn WaitClock>,
@@ -49,20 +89,37 @@ pub(crate) struct VSyncProvider {
 }
 
 impl VSyncProvider {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn for_display(display: SlowDisplay) -> Self {
+        let SlowDisplay { id, interval } = display;
+        let output = dxgi_output(HMONITOR(u64::from(id) as _))
+            .context("Failed to find the display's DXGI output")
+            .log_err();
+        Self::new(interval, move || {
+            output.as_ref().is_some_and(|output| {
+                // SAFETY: The closure owns the output, and the wait takes no pointers.
+                unsafe { output.WaitForVBlank() }.is_ok()
+            })
+        })
+    }
+
+    pub(crate) fn compositor() -> Self {
         let interval = get_dwm_interval()
             .context("Failed to get DWM interval")
             .log_err()
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
+        Self::new(interval, || {
+            // SAFETY: DwmFlush takes no pointers and waits for the compositor.
+            unsafe { DwmFlush().is_ok() }
+        })
+    }
+
+    fn new(interval: Duration, wait: impl Fn() -> bool + 'static) -> Self {
         Self {
             cadence: VSyncCadence::new(interval),
             clock: Box::new(SystemWaitClock {
                 epoch: Instant::now(),
             }),
-            wait: Box::new(|| {
-                // SAFETY: DwmFlush takes no pointers and waits for the compositor.
-                unsafe { DwmFlush().is_ok() }
-            }),
+            wait: Box::new(wait),
         }
     }
 
@@ -87,6 +144,23 @@ impl VSyncProvider {
     pub(crate) fn set_interval(&mut self, interval: Duration) {
         self.cadence.set_interval(interval);
     }
+}
+
+fn dxgi_output(monitor: HMONITOR) -> Result<IDXGIOutput> {
+    // SAFETY: This takes no pointers and returns an owned interface.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+    // SAFETY: The factory is live, and the call returns an owned interface.
+    (0..)
+        .map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
+        .flat_map(|adapter| {
+            // SAFETY: The adapter is live, and the call returns an owned interface.
+            (0..).map_while(move |index| unsafe { adapter.EnumOutputs(index) }.ok())
+        })
+        .find(|output| {
+            // SAFETY: The output is live, and the description is returned by value.
+            unsafe { output.GetDesc() }.is_ok_and(|desc| desc.Monitor == monitor)
+        })
+        .context("no output shows this display")
 }
 
 fn get_dwm_interval() -> Result<Duration> {
@@ -159,6 +233,23 @@ mod tests {
             clock: Box::new(SharedClock(clock)),
             wait: Box::new(wait),
         }
+    }
+
+    #[test]
+    fn only_displays_slower_than_the_fastest_need_their_own_clock() {
+        let hz = |rate: f64| Some(Duration::from_secs_f64(1. / rate));
+        let slow = |rates: &[Option<Duration>]| -> Vec<u64> {
+            let displays = rates.iter().zip(1..);
+            slow_displays(displays.map(|(interval, id)| (DisplayId::new(id), *interval)))
+                .into_iter()
+                .map(|display| display.id.into())
+                .collect()
+        };
+
+        assert_eq!(slow(&[hz(60.), hz(144.), hz(120.), None]), [1, 3]);
+        assert_eq!(slow(&[hz(60.), hz(59.)]), [0; 0]);
+        assert_eq!(slow(&[hz(60.)]), [0; 0]);
+        assert_eq!(slow(&[None, None]), [0; 0]);
     }
 
     #[test]

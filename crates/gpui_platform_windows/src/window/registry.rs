@@ -8,13 +8,13 @@ use std::{
     time::Duration,
 };
 
-use gpui::{FrameRequestSource, PlatformDisplay, PlatformFrameSignal};
+use gpui::{DisplayId, FrameRequestSource, PlatformDisplay, PlatformFrameSignal};
 use gpui_util::ResultExt;
 use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
+    Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow, RDW_INVALIDATE, RedrawWindow},
     System::Threading::GetCurrentThreadId,
     UI::{
         Input::KeyboardAndMouse::{GetActiveWindow, IsWindowEnabled},
@@ -25,7 +25,9 @@ use windows::Win32::{
     },
 };
 
+use crate::display::WindowsDisplay;
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
+use crate::vsync::FrameClock;
 use crate::vsync_worker::VsyncWorker;
 use crate::window::{
     WindowsWindowInner, cover::CoverLimit, is_cloaked, is_shown_and_not_minimized,
@@ -48,6 +50,7 @@ impl WindowRegistry {
                 windows: RwLock::default(),
                 display_on: AtomicBool::new(true),
                 session_locked: AtomicBool::new(false),
+                slow_displays: RwLock::default(),
                 validation_number,
                 refresh_dirty,
             }),
@@ -257,6 +260,12 @@ impl WindowRegistry {
             .is_some_and(|window| window.cover_limit.lock().uncover())
     }
 
+    /// Sets which displays pace the windows on them. The caller runs a vsync
+    /// worker for each. The compositor paces windows on all other displays.
+    pub(crate) fn set_slow_displays(&self, displays: SmallVec<[DisplayId; 2]>) {
+        *self.vsync.slow_displays.write() = displays;
+    }
+
     pub(crate) fn vsync_windows(&self) -> std::sync::Weak<VsyncWindows> {
         Arc::downgrade(&self.vsync)
     }
@@ -273,6 +282,20 @@ impl WindowRegistry {
                 .refresh_interval_nanos
                 .store(refresh_interval_nanos(interval), Ordering::Release);
         }
+    }
+}
+
+fn clock_for_window(hwnd: HWND, slow_displays: &[DisplayId]) -> FrameClock {
+    if slow_displays.is_empty() {
+        return FrameClock::Compositor;
+    }
+    // SAFETY: This queries the HWND without retaining it.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let display = WindowsDisplay::display_id_for_monitor(monitor);
+    if slow_displays.contains(&display) {
+        FrameClock::Display(display)
+    } else {
+        FrameClock::Compositor
     }
 }
 
@@ -302,6 +325,7 @@ pub(crate) struct VsyncWindows {
     windows: RwLock<SmallVec<[VsyncWindow; 4]>>,
     display_on: AtomicBool,
     session_locked: AtomicBool,
+    slow_displays: RwLock<SmallVec<[DisplayId; 2]>>,
     validation_number: usize,
     refresh_dirty: Arc<AtomicBool>,
 }
@@ -330,9 +354,9 @@ impl VsyncWindows {
             .any(|window| window.handle.as_raw() == hwnd)
     }
 
-    /// Invalidate each presentable window that requested a frame or just
-    /// became presentable. Return whether any window needs the compositor
-    /// clock: an invalidated window may request another frame. A visible,
+    /// Invalidate each presentable window on this clock that requested a frame
+    /// or just became presentable. Return whether any window needs the clock:
+    /// an invalidated window may request another frame. A visible,
     /// cloaked window (for example on another virtual desktop) can uncloak
     /// without a window message, and the frame of a covered window can wait;
     /// both use the idle cover-check cadence instead of running vsync while
@@ -340,10 +364,11 @@ impl VsyncWindows {
     pub(crate) fn request_frames(
         &self,
         worker: &VsyncWorker,
+        clock: FrameClock,
         signal_at: Option<gpui::Instant>,
         signal_source: FrameRequestSource,
     ) -> bool {
-        self.request_frames_with(worker, signal_at, signal_source, |hwnd| {
+        self.request_frames_with(worker, clock, signal_at, signal_source, |hwnd| {
             // SAFETY: The HWND remains registered and invalidation does not force synchronous paint.
             unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) }.ok()
         })
@@ -356,6 +381,7 @@ impl VsyncWindows {
     pub(super) fn request_frames_with(
         &self,
         worker: &VsyncWorker,
+        clock: FrameClock,
         signal_at: Option<gpui::Instant>,
         signal_source: FrameRequestSource,
         mut invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
@@ -366,6 +392,7 @@ impl VsyncWindows {
             return false;
         }
         let now = signal_at.unwrap_or_else(gpui::Instant::now);
+        let slow_displays = self.slow_displays.read();
         let mut needs_vsync = false;
         let mut frame_waits = false;
         // The compositor keeps its pace while the display is off or locked, so nothing
@@ -373,6 +400,9 @@ impl VsyncWindows {
         let display_shows_windows = self.display_shows_windows();
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
+            if clock_for_window(hwnd, &slow_displays) != clock {
+                continue;
+            }
             let shown = display_shows_windows && is_shown_and_not_minimized(hwnd);
             let presentable = shown && !is_cloaked(hwnd);
             let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
@@ -421,14 +451,17 @@ impl VsyncWindows {
         needs_vsync
     }
 
-    /// Shortest refresh among presentable windows. A mixed 60 Hz and 120 Hz
-    /// desktop paces at the faster display so the 120 Hz window is not capped.
+    /// Shortest refresh among the presentable windows that follow the compositor.
     pub(crate) fn fastest_presentable_refresh_interval(&self) -> Option<Duration> {
         let windows = self.windows.read();
+        let slow_displays = self.slow_displays.read();
         let mut fastest = None;
         for window in windows.iter() {
             let hwnd = window.handle.as_raw();
-            if !is_shown_and_not_minimized(hwnd) || is_cloaked(hwnd) {
+            if clock_for_window(hwnd, &slow_displays) != FrameClock::Compositor
+                || !is_shown_and_not_minimized(hwnd)
+                || is_cloaked(hwnd)
+            {
                 continue;
             }
             let nanos = window.refresh_interval_nanos.load(Ordering::Acquire);

@@ -125,7 +125,6 @@ impl ActionStatistics {
                     .expect("just checked it is not full");
             };
 
-            // Every action qualifies until the list is full.
             if self.longest_runtimes.is_full() {
                 self.runtime_to_beat = self
                     .longest_runtimes
