@@ -6194,27 +6194,25 @@ pub(crate) mod tests {
                     let _ = ShowWindow(owner, SW_SHOWNA);
                     let _ = SetActiveWindow(owner);
                 }
-                let params = WindowParams {
-                    window_bounds: WindowBounds::Windowed(bounds),
-                    titlebar: None,
-                    kind: WindowKind::Dialog,
-                    is_movable: true,
-                    app_owns_titlebar_drag: false,
-                    is_resizable: true,
-                    is_minimizable: true,
-                    focus: false,
-                    show: false,
-                    icon: None,
-                    display_id: None,
-                    app_id: None,
-                    window_min_size: None,
-                };
                 let open = |graphics| {
-                    window
-                        .resources
-                        .create_window(window.handle, &params, graphics)
+                    let params = WindowParams {
+                        window_bounds: WindowBounds::Windowed(bounds),
+                        titlebar: None,
+                        kind: WindowKind::Dialog,
+                        is_movable: true,
+                        app_owns_titlebar_drag: false,
+                        is_resizable: true,
+                        is_minimizable: true,
+                        focus: false,
+                        show: false,
+                        icon: None,
+                        display_id: None,
+                        app_id: None,
+                        window_min_size: None,
+                    };
+                    window.resources.open(window.handle, params, graphics)
                 };
-                // SAFETY: These calls only query and destroy windows of this thread.
+                // SAFETY: IsWindowEnabled only queries the owner, which belongs to this thread.
                 unsafe {
                     anyhow::ensure!(open(WindowGraphics::Unavailable).is_err());
                     anyhow::ensure!(
@@ -6222,9 +6220,9 @@ pub(crate) mod tests {
                         "the owner stays blocked by a dialog that never opened"
                     );
                     let dialog = open(WindowGraphics::Unrendered)?;
-                    anyhow::ensure!(dialog.modal_owner == Some(owner));
+                    anyhow::ensure!(window.resources.registry.has_modal_dialog(owner));
                     anyhow::ensure!(!IsWindowEnabled(owner).as_bool());
-                    super::DestroyWindow(dialog.hwnd)?;
+                    drop(dialog);
                     anyhow::ensure!(IsWindowEnabled(owner).as_bool());
                 }
                 Ok(())
