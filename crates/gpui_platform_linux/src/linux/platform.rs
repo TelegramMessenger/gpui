@@ -3832,6 +3832,7 @@ mod tests {
         use super::super::{
             CLIPBOARD_MAX_BYTES, PIPE_READ_TIMEOUT, TRANSFER_TIME, read_fd_with_limit,
         };
+        use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
         use std::io::Write as _;
         use std::time::{Duration, Instant};
 
@@ -3968,17 +3969,28 @@ mod tests {
             );
         }
 
-        #[test]
-        fn accepts_no_more_than_the_limit() {
-            for (len, accepted) in [(10_000, true), (10_001, false)] {
+        #[gpui::test]
+        async fn accepts_no_more_than_the_limit(cx: &mut TestAppContext) {
+            const LIMIT: usize = 10_000;
+
+            // FreeBSD can wait for a reader even when the write fits in the pipe.
+            cx.executor().allow_blocking_threads();
+            let read_payload = async |len| {
                 let mut pipe = filedescriptor::Pipe::new().unwrap();
-                pipe.write.write_all(&vec![b'x'; len]).unwrap();
-                drop(pipe.write);
+                let writer = cx.spawn_blocking(move || pipe.write.write_all(&vec![b'x'; len]));
 
                 let deadline = Instant::now() + PIPE_READ_TIMEOUT;
-                let result = read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, 10_000, deadline);
-                assert_eq!(result.is_ok(), accepted, "{len} bytes: {result:?}");
-            }
+                let result = read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, LIMIT, deadline);
+                writer.await.unwrap();
+                result
+            };
+
+            assert_eq!(read_payload(LIMIT).await.unwrap().len(), LIMIT);
+            let err = read_payload(LIMIT + 1).await.unwrap_err();
+            assert!(
+                err.to_string().contains("more than"),
+                "unexpected error: {err}"
+            );
         }
 
         #[test]

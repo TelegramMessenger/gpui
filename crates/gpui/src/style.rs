@@ -662,7 +662,7 @@ impl TextStyle {
         }
 
         if let Some(color) = style.color {
-            self.color = self.color.blend(color);
+            self.color = color.over(self.color);
         }
 
         if let Some(factor) = style.fade_out {
@@ -724,7 +724,7 @@ impl TextStyle {
         let style = style.into();
         let mut color = self.color;
         if let Some(highlight_color) = style.color {
-            color = color.blend(highlight_color);
+            color = highlight_color.over(color);
         }
         if let Some(factor) = style.fade_out {
             color.fade_out(factor);
@@ -1111,7 +1111,7 @@ impl HighlightStyle {
                 .color
                 .map(|other_color| {
                     if let Some(color) = self.color {
-                        color.blend(other_color)
+                        other_color.over(color)
                     } else {
                         other_color
                     }
@@ -1513,7 +1513,7 @@ into_taffy_style!(Position, Relative, Absolute);
 
 #[cfg(test)]
 mod tests {
-    use crate::{Styled, blue, green, px, red, yellow};
+    use crate::{Styled, blue, green, hsla, px, red, yellow};
 
     #[test]
     fn opaque_match_over_dimmed_text_keeps_its_own_opacity() {
@@ -1595,8 +1595,10 @@ mod tests {
             "Combining empty styles should not produce a non-empty style."
         );
 
+        let translucent_red = red().alpha(0.5);
+        let translucent_blue = blue().alpha(0.25);
         let style_b = HighlightStyle {
-            color: Some(red()),
+            color: Some(translucent_red),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(2.),
                 color: Some(blue()),
@@ -1628,7 +1630,7 @@ mod tests {
         let style_c = expected_style;
 
         let style_d = HighlightStyle {
-            color: Some(blue().alpha(0.7)),
+            color: Some(translucent_blue),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(4.),
                 color: Some(crate::red()),
@@ -1644,8 +1646,14 @@ mod tests {
             }),
         };
 
+        let blended = Rgba {
+            r: 0.6,
+            g: 0.0,
+            b: 0.4,
+            a: 0.625,
+        };
         let expected_style = HighlightStyle {
-            color: Some(red().blend(blue().alpha(0.7))),
+            color: Some(blended.into()),
             strikethrough: Some(StrikethroughStyle {
                 thickness: px(4.),
                 color: Some(red()),
@@ -1666,6 +1674,42 @@ mod tests {
         assert_eq!(
             style_c, expected_style,
             "Blending styles should blend properties where possible and override all others"
+        );
+
+        let purple = Rgba {
+            r: 0.75,
+            g: 0.0,
+            b: 0.25,
+            a: 1.0,
+        };
+        let muted_red = hsla(0.0, 0.4, 0.5, 0.5);
+        for (base, overlay, expected) in [
+            (red(), translucent_blue, purple.into()),
+            (red().alpha(0.0), muted_red, muted_red),
+            (red().alpha(0.0), blue().alpha(0.0), red().alpha(0.0)),
+            (translucent_red, blue().alpha(0.0), translucent_red),
+            (translucent_red, blue(), blue()),
+        ] {
+            let result = HighlightStyle::color(base).highlight(HighlightStyle::color(overlay));
+            assert_eq!(result.color, Some(expected), "{overlay:?} over {base:?}");
+        }
+    }
+
+    #[test]
+    fn test_text_style_highlight_composites_over_text_color() {
+        let style = TextStyle {
+            color: red().alpha(0.5),
+            ..Default::default()
+        };
+        let expected = Rgba {
+            r: 0.6,
+            g: 0.0,
+            b: 0.4,
+            a: 0.625,
+        };
+        assert_eq!(
+            style.highlight(blue().alpha(0.25)).color,
+            Hsla::from(expected)
         );
     }
 

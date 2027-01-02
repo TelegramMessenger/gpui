@@ -1003,6 +1003,38 @@ fn translucent_images_blend_with_opacity_corners_and_grayscale() -> Result<()> {
     Ok(())
 }
 
+/// A translucent underline covers what is behind it exactly as much as a quad of its color does.
+/// Strikethroughs are straight underlines to the renderer.
+#[test]
+fn translucent_underlines_blend_like_quads() -> Result<()> {
+    const SIDE: f32 = 32.;
+    let mut renderer = headless_renderer()?;
+    for (opacity, blended) in [
+        (1., BLACK),
+        (0.5, [128, 128, 128, 255]),
+        (0.25, [191, 191, 191, 255]),
+    ] {
+        let color = gpui::black().opacity(opacity);
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 3. * SIDE, SIDE, gpui::white()));
+        scene.insert_primitive(solid_quad(0., 0., SIDE, SIDE, color));
+        scene.insert_primitive(underline(SIDE, SIDE, false, color));
+        scene.insert_primitive(underline(2. * SIDE, SIDE, true, color));
+        scene.finish();
+
+        let image =
+            renderer.render_scene_to_image(&scene, device_size(3 * SIDE as i32, SIDE as i32))?;
+        for (kind, x) in [("quad", 16), ("straight", 48), ("wavy", 80)] {
+            let actual = rgba_pixel(&image, x, 16);
+            assert!(
+                colors_match(actual, blended),
+                "{kind} at opacity {opacity} was {actual:?}, expected {blended:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn svg_dimensions_follow_the_atlas_tile() -> Result<()> {
     let renderer = headless_renderer()?;
@@ -1833,6 +1865,24 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         border_color: color,
         corner_radii: Corners::default(),
         border_widths: Edges::default(),
+    }
+}
+
+/// An underline in a square `side` pixels wide whose top left corner is at (`x`, 0). Its stroke is
+/// as thick as the square, which fits one period of a wave, so both kinds cover the center.
+fn underline(x: f32, side: f32, wavy: bool, color: Hsla) -> Underline {
+    let bounds = Bounds {
+        origin: Point::new(ScaledPixels(x), ScaledPixels(0.)),
+        size: Size::new(ScaledPixels(side), ScaledPixels(side)),
+    };
+    Underline {
+        order: 0,
+        wave_thickness: ScaledPixels(side),
+        bounds,
+        content_mask: ContentMask { bounds },
+        color,
+        thickness: ScaledPixels(side),
+        wavy: wavy.into(),
     }
 }
 

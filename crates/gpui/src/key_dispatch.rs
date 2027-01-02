@@ -144,7 +144,7 @@ type ModifiersChangedListener = Rc<dyn Fn(&ModifiersChangedEvent, &mut Window, &
 #[derive(Clone)]
 pub(crate) struct DispatchActionListener {
     pub(crate) action_type: TypeId,
-    pub(crate) listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
+    pub(crate) listener: Rc<dyn Fn(&dyn Action, DispatchPhase, &mut Window, &mut App)>,
 }
 
 /// Structural identity for cross-window comparisons. Raw focus and view IDs
@@ -635,7 +635,7 @@ impl DispatchTree {
     pub(crate) fn on_action(
         &mut self,
         action_type: TypeId,
-        listener: Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>,
+        listener: Rc<dyn Fn(&dyn Action, DispatchPhase, &mut Window, &mut App)>,
     ) {
         self.active_node()
             .action_listeners

@@ -104,7 +104,7 @@ impl App {
             match window.as_deref_mut() {
                 Some(window) => {
                     window.invoke_action_handler(action, phase, self, |action, phase, _, cx| {
-                        listener(action, phase, cx);
+                        listener(action.as_any(), phase, cx);
                     })
                 }
                 None => listener(action.as_any(), phase, self),

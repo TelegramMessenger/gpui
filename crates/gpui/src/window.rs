@@ -11558,6 +11558,16 @@ impl Window {
         action_type: TypeId,
         listener: impl Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
+        self.on_action_inner(action_type, move |action, phase, window, cx| {
+            listener(action.as_any(), phase, window, cx);
+        });
+    }
+
+    pub(crate) fn on_action_inner(
+        &mut self,
+        action_type: TypeId,
+        listener: impl Fn(&dyn Action, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
         self.invalidator.debug_assert_paint();
 
         self.rendered_frame
@@ -11582,9 +11592,7 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         if condition {
-            self.rendered_frame
-                .dispatch_tree
-                .on_action(action_type, Rc::new(listener));
+            self.on_action(action_type, listener);
         }
     }
 
@@ -20410,6 +20418,39 @@ mod tests {
         window
             .read_with(cx, |view, _| assert_eq!(view.action_count, 1))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn boxed_action_listener_receives_dispatched_value(cx: &mut TestAppContext) {
+        #[derive(Clone, PartialEq, serde::Deserialize, schemars::JsonSchema, crate::Action)]
+        #[action(namespace = window_test)]
+        struct SelectItem {
+            index: usize,
+        }
+
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let (_, mut cx) = cx.add_window_view({
+            let received = received.clone();
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                FnView(Box::new(move |_, _| {
+                    let received = received.clone();
+                    div()
+                        .track_focus(&focus)
+                        .on_boxed_action(&SelectItem { index: 0 }, move |action, _, _| {
+                            received
+                                .borrow_mut()
+                                .push(action.as_any().downcast_ref::<SelectItem>().unwrap().index);
+                        })
+                        .into_any_element()
+                }))
+            }
+        });
+        cx.run_frame();
+        cx.dispatch_action(SelectItem { index: 42 });
+        cx.dispatch_action(SelectItem { index: 17 });
+        assert_eq!(*received.borrow(), [42, 17]);
     }
 
     #[gpui::test]

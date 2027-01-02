@@ -781,7 +781,7 @@ impl Render for InputExample {
                             .child("Reset")
                             .hover(|style| {
                                 style
-                                    .bg(yellow().blend(opaque_grey(0.5, 0.5)))
+                                    .bg(opaque_grey(0.5, 0.5).over(yellow()))
                                     .cursor_pointer()
                             })
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_reset_click)),
