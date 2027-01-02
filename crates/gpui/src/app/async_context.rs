@@ -6,9 +6,11 @@ use crate::{
 };
 use anyhow::Context as _;
 use derive_more::{Deref, DerefMut};
+use futures::Stream;
 use futures::channel::oneshot;
 use futures::future::FutureExt;
-use std::{future::Future, rc::Weak};
+use gpui_scheduler::Cooperative;
+use std::{future::Future, rc::Weak, time::Duration};
 
 use super::{Context, WeakEntity};
 
@@ -275,6 +277,67 @@ impl AsyncApp {
     /// Get an executor which can be used to spawn futures in the foreground.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
         &self.foreground_executor
+    }
+
+    /// Lets other foreground work run if this task has already run for at least
+    /// `budget` without a break, and continues right away otherwise. See
+    /// [`ForegroundExecutor::yield_if_needed`] for what counts towards `budget`.
+    ///
+    /// ```
+    /// use gpui::{App, Task};
+    /// use std::time::Duration;
+    ///
+    /// fn count_words(lines: Vec<String>, cx: &App) -> Task<usize> {
+    ///     cx.spawn(async move |cx| {
+    ///         let mut words = 0;
+    ///         for line in lines {
+    ///             cx.yield_if_needed(Duration::from_millis(4)).await;
+    ///             words += line.split_whitespace().count();
+    ///         }
+    ///         words
+    ///     })
+    /// }
+    /// ```
+    pub fn yield_if_needed(&self, budget: Duration) -> impl Future<Output = ()> + use<> {
+        self.foreground_executor.yield_if_needed(budget)
+    }
+
+    /// Wraps `stream` to do [`Self::yield_if_needed`] with `budget` before each item,
+    /// so that a loop over a stream that always has one can't block the main thread.
+    ///
+    /// This only works if the loop `await`s the items, and not for a `select!` over
+    /// several wrapped streams. See [`ForegroundExecutor::cooperative`] for what to
+    /// do there.
+    ///
+    /// ```
+    /// use futures::{StreamExt as _, channel::mpsc};
+    /// use gpui::Context;
+    /// use std::time::Duration;
+    ///
+    /// struct Log {
+    ///     lines: Vec<String>,
+    /// }
+    ///
+    /// impl Log {
+    ///     fn follow(&mut self, lines: mpsc::UnboundedReceiver<String>, cx: &mut Context<Self>) {
+    ///         cx.spawn(async move |this, cx| {
+    ///             let mut lines = cx.cooperative(lines, Duration::from_millis(4));
+    ///             while let Some(line) = lines.next().await {
+    ///                 let updated = this.update(cx, |this, cx| {
+    ///                     this.lines.push(line);
+    ///                     cx.notify();
+    ///                 });
+    ///                 if updated.is_err() {
+    ///                     break;
+    ///                 }
+    ///             }
+    ///         })
+    ///         .detach();
+    ///     }
+    /// }
+    /// ```
+    pub fn cooperative<S: Stream + Unpin>(&self, stream: S, budget: Duration) -> Cooperative<S> {
+        self.foreground_executor.cooperative(stream, budget)
     }
 
     /// Invoke the given function in the context of the app, then flush any effects produced during its invocation.

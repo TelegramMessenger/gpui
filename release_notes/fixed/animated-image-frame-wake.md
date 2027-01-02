@@ -1,0 +1,1 @@
+gpui: An animated image redraws its window when its current frame ends, and only while it is visible, instead of at every vsync. A window with an animated image at rest no longer redraws at the display rate, and one whose animated images are hidden or scrolled out of view does not redraw for them at all. An image that comes back into view continues from the frame it stopped at.

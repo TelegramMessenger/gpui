@@ -68,6 +68,11 @@ impl ForegroundSession<Coalesced> {
     /// on this thread until it returns `false`, then [`Self::rearm_wake`], or
     /// [`Self::rearm_or_wake`] to yield with turns still queued.
     ///
+    /// A task that wakes itself while it is being polled yields to the event
+    /// loop. [`Self::turn`] skips it until [`Self::rearm_wake`] returns
+    /// [`WakeStatus::Yielded`], or [`Self::rearm_or_wake`] or
+    /// [`Self::resume_yielded`] is called.
+    ///
     /// `wake` should not panic. If it does, the work stays queued and the next
     /// submission calls `wake` again. A call that another thread had already
     /// begun can still arrive after [`Self::close`] returns.
@@ -77,6 +82,13 @@ impl ForegroundSession<Coalesced> {
     ) -> Self {
         let scheduler: Arc<dyn Scheduler> = Arc::new(PlatformScheduler::new(dispatcher));
         Self::from_session(LocalSession::with_wake(scheduler, wake))
+    }
+
+    /// Lets turns take the tasks that yielded, for an event loop that has had a
+    /// pass and takes more turns without calling [`Self::rearm_wake`] or
+    /// [`Self::rearm_or_wake`] first.
+    pub fn resume_yielded(&self) {
+        self.session.resume_yielded();
     }
 
     /// Re-arms a coalesced wake notification if no turns remain queued.

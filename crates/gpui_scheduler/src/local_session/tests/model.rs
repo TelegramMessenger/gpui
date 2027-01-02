@@ -19,7 +19,7 @@ use crate::{
     local_session::{
         Cancelled, Lifetime, PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask,
         ThreadHost, TurnKind,
-        inbox::{Inbox, PopKind},
+        inbox::{Inbox, PopKind, YieldsTo},
     },
 };
 use proptest::{collection::vec, prelude::*, sample::Index};
@@ -129,6 +129,7 @@ enum Op {
     DropExecutor,
     RearmWake,
     RearmOrWake,
+    ResumeYielded,
     /// Closes the session, or drops its seed.
     Close(Cancelled),
 }
@@ -208,7 +209,14 @@ const NORMAL_TURNS_PER_IDLE_TURN: u32 = 3;
 #[derive(Clone, Copy)]
 enum Lane {
     Normal,
-    Idle { deadline: Option<Duration> },
+    Idle {
+        deadline: Option<Duration>,
+    },
+    /// The task queued itself while it was polled, so turns skip it for now.
+    Yielded {
+        /// Whether it is normal work, which idle work still waits for.
+        normal: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -280,6 +288,8 @@ struct Model {
     executor: bool,
     /// How many turns are running, each nested in the one before.
     running_turns: usize,
+    /// The tasks being polled, each nested in the one before.
+    polled: Vec<TaskId>,
     events: Vec<Event>,
 }
 
@@ -306,6 +316,7 @@ impl Model {
             handle: seed,
             executor: false,
             running_turns: 0,
+            polled: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -401,6 +412,7 @@ impl Model {
             }
             Op::RearmWake => self.rearm_wake(),
             Op::RearmOrWake => self.rearm_or_wake(),
+            Op::ResumeYielded => self.resume_yielded(),
             Op::Close(cancelled) => {
                 // A dropped seed closes without a session to say how.
                 let cancelled = if mem::take(&mut self.seed) {
@@ -415,19 +427,60 @@ impl Model {
 
     /// Queues a task behind the others and requests a turn for it.
     fn enqueue(&mut self, id: TaskId) {
+        if self.request_turn_for(id) {
+            self.push_in_lane(id);
+        }
+    }
+
+    /// Queues a task that woke itself while it was polled. It waits for the
+    /// event loop if there is one.
+    fn enqueue_from_own_poll(&mut self, id: TaskId) {
+        if !self.yields_to_event_loop() {
+            self.enqueue(id);
+        } else if self.request_turn_for(id) {
+            let normal = match self.dispatch(id) {
+                LocalDispatch::Normal => true,
+                LocalDispatch::WhenIdle { timeout: _ } => false,
+            };
+            self.queue.push_back((id, Lane::Yielded { normal }));
+        }
+    }
+
+    /// Returns whether the task can be queued.
+    fn request_turn_for(&mut self, id: TaskId) -> bool {
         if self.phase == Phase::Closed {
             // Only reached for a task that is being polled, which notices
             // that the session closed when that poll returns.
-            return;
+            return false;
         }
-        let dispatch = if self.tasks[id].cancelled {
+        self.request_turn(self.dispatch(id));
+        self.tasks[id].queued = true;
+        true
+    }
+
+    /// Only the session of an event loop's owner keeps its tasks from holding
+    /// up that loop.
+    fn yields_to_event_loop(&self) -> bool {
+        match (self.mode, self.notify_style) {
+            (Mode::Owner, NotifyStyle::Coalesced) => true,
+            (Mode::Work | Mode::Seeded, NotifyStyle::Coalesced) | (_, NotifyStyle::PerTurn) => {
+                false
+            }
+        }
+    }
+
+    /// Cancelled tasks don't wait for idle time to drop their future.
+    fn dispatch(&self, id: TaskId) -> LocalDispatch {
+        let task = &self.tasks[id];
+        if task.cancelled && task.is_live() {
             LocalDispatch::Normal
         } else {
-            self.tasks[id].dispatch
-        };
-        self.request_turn(dispatch);
-        self.tasks[id].queued = true;
-        let lane = match dispatch {
+            task.dispatch
+        }
+    }
+
+    fn push_in_lane(&mut self, id: TaskId) {
+        let lane = match self.dispatch(id) {
             LocalDispatch::Normal => Lane::Normal,
             LocalDispatch::WhenIdle { timeout } => match self.notify_style {
                 NotifyStyle::PerTurn => Lane::Idle {
@@ -444,27 +497,51 @@ impl Model {
         self.queue.push_back((id, lane));
     }
 
+    /// Queues the tasks that yielded behind the others.
+    fn resume_yielded(&mut self) {
+        for normal_lane in [true, false] {
+            while let Some(index) = self.queue.iter().position(|(_, lane)| match lane {
+                Lane::Yielded { normal } => *normal == normal_lane,
+                Lane::Normal | Lane::Idle { deadline: _ } => false,
+            }) && let Some((id, _)) = self.queue.remove(index)
+            {
+                self.push_in_lane(id);
+            }
+        }
+    }
+
     fn first_in_lane(&self, normal: bool) -> Option<usize> {
         self.queue.iter().position(|(_, lane)| match lane {
             Lane::Normal => normal,
             Lane::Idle { deadline: _ } => !normal,
+            Lane::Yielded { normal: _ } => false,
+        })
+    }
+
+    fn has_yielded_normal(&self) -> bool {
+        self.queue.iter().any(|(_, lane)| match lane {
+            Lane::Yielded { normal } => *normal,
+            Lane::Normal | Lane::Idle { deadline: _ } => false,
         })
     }
 
     /// A coalesced session takes normal work first, but lets idle work in
-    /// after every few normal turns it waited for.
+    /// after every few normal turns it waited for. Returns the task's index and
+    /// the streak of normal turns after it.
+    fn next_coalesced(&self) -> Option<(usize, u32)> {
+        let streak = self.normal_streak;
+        let idle_is_due = streak >= NORMAL_TURNS_PER_IDLE_TURN;
+        match (self.first_in_lane(true), self.first_in_lane(false)) {
+            (normal, None) => Some((normal?, streak)),
+            (Some(normal), Some(_)) if !idle_is_due => Some((normal, streak + 1)),
+            (None, Some(_)) if !idle_is_due && self.has_yielded_normal() => None,
+            (_, Some(idle)) => Some((idle, 0)),
+        }
+    }
+
     fn pop_coalesced(&mut self) -> Option<(TaskId, Lane)> {
-        let index = match (self.first_in_lane(true), self.first_in_lane(false)) {
-            (normal, None) => normal?,
-            (Some(normal), Some(_)) if self.normal_streak < NORMAL_TURNS_PER_IDLE_TURN => {
-                self.normal_streak += 1;
-                normal
-            }
-            (_, Some(idle)) => {
-                self.normal_streak = 0;
-                idle
-            }
-        };
+        let (index, streak) = self.next_coalesced()?;
+        self.normal_streak = streak;
         self.queue.remove(index)
     }
 
@@ -475,12 +552,12 @@ impl Model {
             PopKind::Normal => lanes
                 .filter_map(|(index, lane)| match lane {
                     Lane::Normal => Some(index),
-                    Lane::Idle { deadline: _ } => None,
+                    Lane::Idle { deadline: _ } | Lane::Yielded { normal: _ } => None,
                 })
                 .next()?,
             PopKind::Idle => {
                 let idle = lanes.filter_map(|(index, lane)| match lane {
-                    Lane::Normal => None,
+                    Lane::Normal | Lane::Yielded { normal: _ } => None,
                     Lane::Idle { deadline } => Some((index, deadline)),
                 });
                 // The earliest deadline that has passed, then the one queued first.
@@ -651,9 +728,13 @@ impl Model {
         }
         let status = match self.phase {
             Phase::Open => {
-                if !self.queue.is_empty() {
+                if self.next_coalesced().is_some() {
                     self.wake_armed = false;
                     WakeStatus::MoreWork
+                } else if !self.queue.is_empty() {
+                    self.wake_armed = false;
+                    self.resume_yielded();
+                    WakeStatus::Yielded
                 } else if self.close_when_unused() && !self.handle {
                     self.close(Cancelled::AwaitPanics);
                     WakeStatus::Rearmed
@@ -676,6 +757,7 @@ impl Model {
             Phase::Open => {
                 if !self.queue.is_empty() {
                     self.wake_armed = false;
+                    self.resume_yielded();
                     self.events.push(Event::Woken);
                 } else if self.close_when_unused() && !self.handle {
                     self.close(Cancelled::AwaitPanics);
@@ -723,6 +805,7 @@ impl Model {
             }
         }
 
+        self.polled.push(id);
         self.events.push(Event::Polled(id));
         let task = &mut self.tasks[id];
         let (acts, outcome) = match task.script.steps.pop_front() {
@@ -736,6 +819,7 @@ impl Model {
                 Act::Apply(op) => self.apply(&op),
             }
         }
+        self.polled.pop();
 
         let closed = self.is_closed();
         let task = &mut self.tasks[id];
@@ -768,8 +852,25 @@ impl Model {
 
     fn wake(&mut self, id: TaskId) {
         let task = &self.tasks[id];
-        if task.is_live() && !task.queued {
-            self.enqueue(id);
+        if !task.is_live() {
+            return;
+        }
+        match (task.queued, self.polled.last() == Some(&id)) {
+            (false, true) => self.enqueue_from_own_poll(id),
+            (false, false) => self.enqueue(id),
+            (true, true) => {}
+            // Something else wants the task to run, so it no longer waits for
+            // the event loop.
+            (true, false) => {
+                let yielded = self.queue.iter().position(|(queued, lane)| match lane {
+                    Lane::Yielded { normal: _ } => *queued == id,
+                    Lane::Normal | Lane::Idle { deadline: _ } => false,
+                });
+                if let Some(index) = yielded {
+                    self.queue.remove(index);
+                    self.push_in_lane(id);
+                }
+            }
         }
     }
 
@@ -1273,7 +1374,7 @@ impl Env {
                     record(Event::Woken);
                 };
                 let owned = |lifetime, wake| {
-                    let inbox = Inbox::with_wake(lifetime, wake);
+                    let inbox = Inbox::with_wake(lifetime, YieldsTo::Queue, wake);
                     let host = Box::new(ThreadHost);
                     EnvSession::Coalesced(LocalSession::from_inbox(
                         session_id,
@@ -1405,6 +1506,11 @@ impl Env {
             Op::RearmOrWake => {
                 if let Some(EnvSession::Coalesced(session)) = self.session.get() {
                     session.rearm_or_wake();
+                }
+            }
+            Op::ResumeYielded => {
+                if let Some(EnvSession::Coalesced(session)) = self.session.get() {
+                    session.resume_yielded();
                 }
             }
             Op::Close(cancelled) => {
@@ -1542,7 +1648,7 @@ fn verify(model: &mut Model, env: &Env) -> Result<(), TestCaseError> {
                         .queue
                         .iter()
                         .filter_map(|(_, lane)| match lane {
-                            Lane::Normal => None,
+                            Lane::Normal | Lane::Yielded { normal: _ } => None,
                             Lane::Idle { deadline } => Some(*deadline),
                         })
                         .collect();
@@ -1701,6 +1807,7 @@ fn op(nesting: u32) -> BoxedStrategy<Op> {
         2 => Just(Op::DropExecutor),
         3 => Just(Op::RearmWake),
         2 => Just(Op::RearmOrWake),
+        1 => Just(Op::ResumeYielded),
         1 => prop_oneof![Just(Cancelled::AwaitPanics), Just(Cancelled::AwaitPends)].prop_map(Op::Close),
     ]
     .boxed()

@@ -127,20 +127,18 @@ impl FocusHandle {
             .is_some()
     }
 
-    /// Dispatch an action on the element that rendered this focus handle
+    /// Dispatch an action on the element that rendered this focus handle.
+    ///
+    /// The action's handlers run before this returns. Whether they stop the action's propagation
+    /// doesn't affect the event being dispatched when this is called: call
+    /// [`App::stop_propagation`] to stop that event too.
     pub fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
         if let Some(node_id) = window
             .rendered_frame
             .dispatch_tree
             .focusable_node_id(self.id)
         {
-            let was_propagating = cx.is_propagating();
-            window.dispatch_action_on_node(Some(node_id), action, cx);
-            if was_propagating {
-                cx.propagate();
-            } else {
-                cx.stop_propagation();
-            }
+            cx.with_own_propagation(|cx| window.dispatch_action_on_node(Some(node_id), action, cx));
         }
     }
 }

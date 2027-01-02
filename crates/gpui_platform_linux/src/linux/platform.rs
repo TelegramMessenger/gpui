@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::RefCell,
     env,
     ffi::OsStr,
@@ -6,9 +7,10 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
+use std::{ffi::OsString, fs::File, os::fd::AsFd};
 #[cfg(feature = "wayland")]
 use std::{io::Read as _, os::fd::AsRawFd};
 
@@ -47,6 +49,10 @@ use gpui::{
     BackgroundExecutor, ClickCounter, FileDropEvent, HeldButtons, Modifiers, MouseButton, Pixels,
     PlatformInput, Point, TouchPhase, WindowId, px,
 };
+
+/// How long foreground tasks can hold up input and frames in one pass of the
+/// event loop: half a frame at 120 Hz.
+const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(4);
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -240,9 +246,9 @@ impl LinuxCommon {
                     let common = common.clone();
                     let session = session.clone();
                     loop_handle.insert_idle(move |_| {
-                        let pending = session.pending_turns();
-                        for _ in 0..pending {
-                            if !session.turn() {
+                        let start = Instant::now();
+                        for _ in 0..session.pending_turns() {
+                            if start.elapsed() >= FOREGROUND_SLICE_BUDGET || !session.turn() {
                                 break;
                             }
                             LinuxCommon::run_after_runnable(&common);
@@ -1025,10 +1031,16 @@ impl Platform for LinuxPlatform {
                         ashpd::desktop::file_chooser::SaveFileRequest::default()
                             .identifier(identifier.await)
                             .modal(true)
-                            .title("Save File")
-                            // The portal is another process, with its own working directory.
-                            .current_folder::<PathBuf>(std::path::absolute(directory).ok())
-                            .expect("pathbuf should not be nul terminated");
+                            .title("Save File");
+                    // The portal is another process, with its own working directory.
+                    let directory = std::path::absolute(directory).ok();
+                    request_builder = match request_builder.current_folder::<PathBuf>(directory) {
+                        Ok(request_builder) => request_builder,
+                        Err(err) => {
+                            let _ = done_tx.send(Err(err.into()));
+                            return;
+                        }
+                    };
 
                     if let Some(suggested_name) = suggested_name {
                         request_builder = request_builder.current_name(suggested_name.as_str());
@@ -1080,12 +1092,17 @@ impl Platform for LinuxPlatform {
                 if !has_program("xdg-open") {
                     let environment = environment.unwrap_or_else(GraphicalEnvironment::detect);
                     let token = activation_token.as_deref();
-                    run_open_commands(path.as_os_str(), token, &environment, LAUNCHER_FAILS_WITHIN)
-                        .await;
+                    run_open_commands(
+                        launcher_path(&path).as_os_str(),
+                        token,
+                        &environment,
+                        LAUNCHER_FAILS_WITHIN,
+                    )
+                    .await;
                     return;
                 }
                 let mut command = new_std_command("xdg-open");
-                command.arg(path);
+                command.arg(launcher_path(&path).as_os_str());
                 if let Some(token) = activation_token {
                     command.env("XDG_ACTIVATION_TOKEN", token);
                 }
@@ -1421,6 +1438,16 @@ fn strip_deleted_suffix(path: PathBuf, exists: impl Fn(&Path) -> bool) -> PathBu
     }
 }
 
+/// Keeps launchers from reading a path like `-notes.txt` as an option. `xdg-open` doesn't support
+/// `--`.
+fn launcher_path(path: &Path) -> Cow<'_, Path> {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Path::new(".").join(path).into()
+    } else {
+        path.into()
+    }
+}
+
 /// A launcher that runs for longer than this has opened its target. Without a desktop environment,
 /// `xdg-open` waits until the browser that it started ends, and fails if the browser crashed. This is
 /// longer than the 25 seconds that a launcher can wait for a D-Bus answer.
@@ -1544,7 +1571,7 @@ pub(super) fn reveal_path_internal(
                     .filter(|folder| !folder.as_os_str().is_empty())
                     .unwrap_or(Path::new("."));
                 run_open_commands(
-                    folder.as_os_str(),
+                    launcher_path(folder).as_os_str(),
                     activation_token.as_deref(),
                     &environment,
                     LAUNCHER_FAILS_WITHIN,
@@ -1572,7 +1599,7 @@ pub(super) fn reveal_path_internal(
                 path.parent().unwrap_or(Path::new(""))
             };
             run_open_commands(
-                directory.as_os_str(),
+                launcher_path(directory).as_os_str(),
                 activation_token.as_deref(),
                 &environment,
                 LAUNCHER_FAILS_WITHIN,
@@ -2755,6 +2782,19 @@ mod tests {
             Some(PathBuf::from("bad\0path")),
         ] {
             assert_eq!(portal_starting_directory(directory, &executor).await, None);
+        }
+    }
+
+    #[test]
+    fn launchers_do_not_read_paths_as_options() {
+        for (path, expected) in [
+            ("-notes.txt", "./-notes.txt"),
+            ("--help", "./--help"),
+            ("-dir/notes.txt", "./-dir/notes.txt"),
+            ("notes.txt", "notes.txt"),
+            ("/tmp/-notes.txt", "/tmp/-notes.txt"),
+        ] {
+            assert_eq!(launcher_path(Path::new(path)), Path::new(expected));
         }
     }
 
@@ -4810,6 +4850,22 @@ mod display_mode_tests {
         let failure = ashpd::Error::Response(ashpd::desktop::ResponseError::Other);
         assert!(file_picker_response_was_cancelled(&cancelled));
         assert!(!file_picker_response_was_cancelled(&failure));
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn save_dialog_reports_a_directory_with_a_nul_byte() {
+        run_scenario(
+            "save_dialog_reports_a_directory_with_a_nul_byte",
+            WindowingModes::all(),
+            |cx| {
+                Box::pin(async move {
+                    let path =
+                        cx.update(|cx| cx.prompt_for_new_path(Path::new("bad\0directory"), None));
+                    assert!(path.await.expect("the dialog responds").is_err());
+                })
+            },
+        );
     }
 }
 

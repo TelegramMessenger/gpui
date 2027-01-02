@@ -920,6 +920,22 @@ fn invalid_sizes_are_rejected() -> Result<()> {
     Ok(())
 }
 
+/// Uploading them anyway would read past the end of the bytes.
+#[test]
+fn tiles_with_too_few_bytes_are_rejected() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let size = device_size(2, 2);
+    assert!(insert_image(&*atlas, 1, size, &bgra(RED).repeat(3)).is_err());
+    assert!(insert_svg(&*atlas, "short", size, &[255; 3]).is_err());
+
+    // The rejected tile isn't cached, so the same image can still be added.
+    let tile = insert_image(&*atlas, 1, size, &bgra(RED).repeat(4))?;
+    let image = renderer.render_scene_to_image(&sprite_scene(tile, 8.), device_size(8, 8))?;
+    assert_pixel(&image, 4, 4, RED);
+    Ok(())
+}
+
 /// An image drawn bigger than it is shows only its own pixels, up to its edges, where
 /// filtering could otherwise blend in the image next to it in the atlas.
 #[test]

@@ -139,13 +139,7 @@ impl ThreadedDispatcher {
     /// considered idle. Must be called on the thread that created this
     /// dispatcher.
     pub fn run_until_idle(&self, session: &ForegroundSession<Coalesced>) {
-        self.run_until_idle_with(session, || {
-            let mut ran_any = false;
-            while session.turn() {
-                ran_any = true;
-            }
-            ran_any
-        });
+        self.run_until_idle_with(session, || self.run_ready_main_tasks(session));
     }
 
     pub(crate) fn run_until_idle_with(
@@ -179,7 +173,7 @@ impl ThreadedDispatcher {
             // callback notifies under, so a wake cannot be lost.
             match session.rearm_wake() {
                 WakeStatus::Rearmed => {}
-                WakeStatus::MoreWork => continue,
+                WakeStatus::MoreWork | WakeStatus::Yielded => continue,
             }
             if *inflight == 0 {
                 // Main-thread notifications happen before in-flight decrements,
@@ -232,6 +226,8 @@ impl ThreadedDispatcher {
             self.is_main_thread(),
             "run_ready_main_tasks must be called on the threaded dispatcher's main thread"
         );
+        // Each batch is a pass, so a task that yields gets one turn in each.
+        session.resume_yielded();
         let pending = session.pending_turns();
         let mut ran_any = false;
         for _ in 0..pending {
@@ -259,6 +255,8 @@ impl ThreadedDispatcher {
             if let Some(result) = ready() {
                 return result;
             }
+            // Frames run after every turn, so each turn is a pass of its own.
+            session.resume_yielded();
             let ran_task = session.turn();
             // A completion poll must not pull an unrelated animation frame
             // into the measured operation.
@@ -273,7 +271,7 @@ impl ThreadedDispatcher {
             let mut inflight = self.idle.inflight.lock();
             match session.rearm_wake() {
                 WakeStatus::Rearmed => {}
-                WakeStatus::MoreWork => continue,
+                WakeStatus::MoreWork | WakeStatus::Yielded => continue,
             }
             self.idle.condvar.wait(&mut inflight);
         }
@@ -629,6 +627,30 @@ mod tests {
         assert_eq!(iterations.load(Ordering::SeqCst), 1);
         assert!(dispatcher.run_ready_main_tasks(&session));
         assert_eq!(iterations.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn run_until_keeps_running_yielding_work_between_frames() {
+        const FRAME_LIMIT: usize = 100;
+
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let session = dispatcher.foreground_session();
+        let task = session.executor().spawn(async {
+            for _ in 0..3 {
+                yield_once().await;
+            }
+        });
+
+        let frames = std::cell::Cell::new(0);
+        dispatcher.run_until_with_frames(
+            &session,
+            || (task.is_ready() || frames.get() == FRAME_LIMIT).then_some(()),
+            || {
+                frames.set(frames.get() + 1);
+                true
+            },
+        );
+        assert!(task.is_ready(), "frames kept a yielding task from running");
     }
 
     #[test]

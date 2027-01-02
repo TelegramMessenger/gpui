@@ -7,7 +7,7 @@ use crate::{
 };
 use futures::channel::oneshot;
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Bounds, Context, Empty, IntoElement, Render,
+    AnyWindowHandle, AppContext, AsyncApp, Bounds, Context, DisplayId, Empty, IntoElement, Render,
     TitlebarOptions, Window, WindowOptions, point, popup::PopupOptions, px, size,
 };
 use libtest_mimic::Completion;
@@ -34,6 +34,22 @@ async fn window_title_round_trip(cx: &mut AsyncApp) {
         })
         .unwrap();
     open_window(cx).await;
+}
+
+// Apps can restore the ID of a display that has been disconnected.
+#[test]
+async fn unknown_display_falls_back_to_an_existing_one(cx: &mut AsyncApp) {
+    let unknown = DisplayId::new(u64::from(u32::MAX));
+    cx.update(|cx| assert!(cx.find_display(unknown).is_none()));
+    let options = WindowOptions {
+        display_id: Some(unknown),
+        ..window_options()
+    };
+    let handle = open_with_options(options, cx).await;
+    let display = handle
+        .update(cx, |_, window, cx| window.display(cx))
+        .unwrap();
+    assert!(display.is_none_or(|display| display.id() != unknown));
 }
 
 #[test]

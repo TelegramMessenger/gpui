@@ -1,4 +1,5 @@
 use super::ImageData;
+use super::animation_decoder::{GifFrames, WebPFrames, rgba_bytes};
 use crate::{
     BgraImage, DefaultImageDecoder, ImageCacheError, ImageDecodeLimits, ImageDecoder, ImageFormat,
     ImageFrame, RenderImage, size,
@@ -7,7 +8,7 @@ use anyhow::{Context as _, Result};
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::error::UnsupportedErrorKind;
 use image::metadata::{LoopCount, Orientation};
-use image::{AnimationDecoder as _, DynamicImage, Frame, Rgba, RgbaImage};
+use image::{AnimationDecoder as _, DynamicImage, Frame, RgbaImage};
 use smallvec::SmallVec;
 use std::io::Cursor;
 use std::sync::{Arc, LazyLock};
@@ -190,19 +191,35 @@ impl ImageDecoder for DefaultImageDecoder {
         let ImageDecodeLimits {
             max_image_bytes,
             max_frame_bytes,
+            max_retained_animation_bytes,
         } = limits;
         let image = match format {
-            image::ImageFormat::Gif => decode_gif_image(bytes, max_frame_bytes)?,
+            image::ImageFormat::Gif => {
+                let repeats = match GifDecoder::new(Cursor::new(bytes))?.loop_count() {
+                    LoopCount::Infinite => None,
+                    LoopCount::Finite(count) => Some(count.get()),
+                };
+                let bytes = Arc::<[u8]>::from(bytes);
+                RenderImage::from_animation(max_retained_animation_bytes, move || {
+                    let frames = GifFrames::new(bytes.clone(), max_frame_bytes)?;
+                    Ok(with_browser_delays(frames))
+                })?
+                .with_repeat_count(repeats)
+            }
             image::ImageFormat::WebP => {
-                let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+                let decoder = WebPDecoder::new(Cursor::new(bytes))?;
                 if decoder.has_animation() {
-                    let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
                     // В WebP первый показ входит в счётчик, в GIF он идёт до повторов.
                     let repeats = match decoder.loop_count() {
                         LoopCount::Infinite => None,
                         LoopCount::Finite(count) => Some(count.get() - 1),
                     };
-                    decode_animated_frames(decoder, "WebP", max_frame_bytes, repeats)?
+                    let bytes = Arc::<[u8]>::from(bytes);
+                    RenderImage::from_animation(max_retained_animation_bytes, move || {
+                        let frames = WebPFrames::new(bytes.clone(), max_frame_bytes)?;
+                        Ok(with_browser_delays(frames))
+                    })?
+                    .with_repeat_count(repeats)
                 } else {
                     decode_static_image(decoder, max_image_bytes)?
                 }
@@ -223,8 +240,17 @@ impl ImageDecoder for DefaultImageDecoder {
     }
 }
 
-fn rgba_bytes(width: u32, height: u32) -> u64 {
-    (u64::from(width) * u64::from(height)).saturating_mul(4)
+/// Encoders write 0 or 10 ms for "unspecified"; browsers show those for 100 ms.
+fn with_browser_delays(
+    frames: impl Iterator<Item = Result<ImageFrame>> + Send,
+) -> impl Iterator<Item = Result<ImageFrame>> + Send {
+    frames.map(|frame| {
+        let mut frame = frame?;
+        if frame.delay <= Duration::from_millis(10) {
+            frame.delay = Duration::from_millis(100);
+        }
+        Ok(frame)
+    })
 }
 
 fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64) -> Result<()> {
@@ -629,76 +655,11 @@ fn tiff_error(error: tiff::TiffError) -> image::ImageError {
     image::ImageError::Decoding(image::error::DecodingError::new(format, error))
 }
 
-/// The GIF decoder can get stuck and return the same error forever.
-const MAX_CONSECUTIVE_FRAME_ERRORS: usize = 64;
-
-fn decode_animated_frames<'a>(
-    decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
-    format_name: &str,
-    max_frame_bytes: u64,
-    repeat_count: Option<u32>,
-) -> Result<RenderImage> {
-    check_decoded_size(&decoder, max_frame_bytes)?;
-    let mut frames = SmallVec::new();
-    let mut consecutive_errors = 0;
-
-    for frame in decoder.into_frames() {
-        match frame {
-            Ok(frame) => {
-                consecutive_errors = 0;
-                let mut delay = Duration::from(frame.delay());
-                // Encoders write 0 or 10 ms for "unspecified"; browsers show those for 100 ms.
-                if delay <= Duration::from_millis(10) {
-                    delay = Duration::from_millis(100);
-                }
-                frames.push(ImageFrame::from_rgba(frame.into_buffer(), delay)?);
-            }
-            // Fail the whole image instead of showing an animation with frames missing.
-            Err(image::ImageError::Limits(error)) => {
-                anyhow::bail!("{format_name} frame exceeds the limit: {error}");
-            }
-            Err(err) => {
-                log::debug!("Skipping {format_name} frame due to decode error: {err}");
-                consecutive_errors += 1;
-                if consecutive_errors == MAX_CONSECUTIVE_FRAME_ERRORS {
-                    break;
-                }
-            }
-        }
-    }
-
-    if frames.is_empty() {
-        anyhow::bail!("{format_name} could not be decoded: all frames failed");
-    }
-
-    Ok(RenderImage::from_frame_data(frames, repeat_count))
-}
-
-fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
-    use image::ImageDecoder as _;
-
-    let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
-    // A GIF frame can be larger than the canvas, and the decoder has no limits by default.
-    // It holds the frame and up to two canvases at once.
-    let (width, height) = decoder.dimensions();
-    let canvas_bytes = rgba_bytes(width, height);
-    let decoder_budget = canvas_bytes
-        .saturating_mul(2)
-        .saturating_add(max_frame_bytes);
-    let mut limits = image::Limits::no_limits();
-    limits.max_alloc = Some(decoder_budget);
-    decoder.set_limits(limits)?;
-    let repeats = match decoder.loop_count() {
-        LoopCount::Infinite => None,
-        LoopCount::Finite(count) => Some(count.get()),
-    };
-    decode_animated_frames(decoder, "GIF", max_frame_bytes, repeats)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::DevicePixels;
+    use image::Rgba;
 
     #[test]
     fn rgb8_png_expands_in_the_decoders_output_buffer() -> Result<()> {
@@ -1111,7 +1072,7 @@ mod tests {
     fn render_image_from_rgba_converts_a_still_image() {
         let buffer = RgbaImage::from_pixel(1, 1, Rgba([255, 32, 0, 128]));
         let image = RenderImage::from_rgba(buffer).unwrap();
-        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.retained_frames().len(), 1);
         assert_eq!(image.frame_duration(0), Duration::ZERO);
         assert_eq!(image.as_bytes(0).unwrap(), [0, 32, 255, 128]);
         assert!(RenderImage::from_rgba(RgbaImage::new(0, 1)).is_err());
@@ -1141,7 +1102,7 @@ mod tests {
         ]);
 
         // Only the valid frame should remain.
-        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.retained_frames().len(), 1);
         assert_eq!(
             image.size(0),
             size(crate::DevicePixels(2), crate::DevicePixels(2))
@@ -1156,7 +1117,7 @@ mod tests {
             Frame::new(RgbaImage::new(0, 5)),
             Frame::new(RgbaImage::new(5, 0)),
         ]);
-        assert_eq!(image.frame_count(), 0);
+        assert_eq!(image.retained_frames().len(), 0);
         // Size of a missing frame is the default (0, 0), which is safe.
         assert_eq!(image.size(0), crate::Size::default());
     }

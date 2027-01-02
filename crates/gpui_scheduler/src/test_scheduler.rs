@@ -3,6 +3,7 @@ use crate::{
     LocalExecutor, LocalSession, Priority, RunnableMeta, Scheduler, SessionId, TestClock, Timer,
     local_session::{Lifetime, SessionHost, UnstartedSession},
     seeds::{calculate_seeds, default_seed, print_seed_progress},
+    yielding::Yield,
 };
 use async_task::{Runnable, WeakWaker};
 use backtrace::{Backtrace, BacktraceFrame};
@@ -237,11 +238,25 @@ impl TestScheduler {
     }
 
     pub fn yield_random(&self) -> impl Future<Output = ()> + Send + Sync + use<> {
+        Yield::times(self.random_yields())
+    }
+
+    fn random_yields(&self) -> u32 {
         let rng = &mut *self.rng.lock();
         if rng.random_bool(0.1) {
-            Yield(rng.random_range(10..20))
+            rng.random_range(10..20)
         } else {
-            Yield(rng.random_range(0..2))
+            rng.random_range(0..2)
+        }
+    }
+
+    /// How often a task yields where it could have, but didn't need to.
+    pub(crate) fn unneeded_yields(&self) -> u32 {
+        let randomize_order = self.state.lock().randomize_order;
+        if randomize_order {
+            self.random_yields()
+        } else {
+            0
         }
     }
 
@@ -1129,6 +1144,8 @@ impl Scheduler for TestScheduler {
 #[derive(Clone, Debug)]
 pub struct TestSchedulerConfig {
     pub seed: u64,
+    /// Run ready tasks in random order, and let [`LocalExecutor::yield_if_needed`]
+    /// yield at random.
     pub randomize_order: bool,
     pub allow_parking: bool,
     /// Record where pending tasks were last polled, to print when parking is
@@ -1348,8 +1365,6 @@ impl TracingWaker {
     }
 }
 
-struct Yield(usize);
-
 /// A wrapper around `Arc<Mutex<StdRng>>` that provides convenient methods
 /// for random number generation without requiring explicit locking.
 #[derive(Clone)]
@@ -1387,20 +1402,6 @@ impl SharedRng {
     /// Generate a random ratio - true with probability `numerator/denominator`.
     pub fn random_ratio(&self, numerator: u32, denominator: u32) -> bool {
         self.0.lock().random_ratio(numerator, denominator)
-    }
-}
-
-impl Future for Yield {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        if self.0 == 0 {
-            Poll::Ready(())
-        } else {
-            self.0 -= 1;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
     }
 }
 

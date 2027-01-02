@@ -1,3 +1,6 @@
+mod animation;
+#[cfg(feature = "image")]
+mod animation_decoder;
 #[cfg(test)]
 mod failed_image_tests;
 mod image;
@@ -15,7 +18,11 @@ pub use image_cache::{
 pub use image_loader::{ImageAssetLoader, ImageCacheError, ImgResourceLoader};
 pub use image_source::ImageSource;
 
+pub(crate) use animation::{DrawId, PlaybackMode, PlaybackPosition, StreamedFrame};
+
 use crate::{DevicePixels, ImageFormat, ParsedSvg, Pixels, Result, SharedString, Size, size};
+use animation::AnimationStream;
+use anyhow::Context as _;
 use smallvec::SmallVec;
 
 use std::{
@@ -29,13 +36,18 @@ use std::{
     time::Duration,
 };
 
-/// Allocation limits a decoder must enforce before allocating pixel buffers.
+/// Memory limits for a decoder. It must reject images over `max_image_bytes` or
+/// `max_frame_bytes` before allocating their pixel buffers.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageDecodeLimits {
     /// Maximum bytes for either the decoder output or the BGRA copy of a still image.
     pub max_image_bytes: u64,
-    /// Maximum bytes per animation frame, since all frames are retained.
+    /// Maximum bytes per animation frame, including frames decoded during playback.
     pub max_frame_bytes: u64,
+    /// Maximum bytes for all frames of an animation together before they are decoded during
+    /// playback instead of kept in memory. Larger animations are not rejected. Pass this to
+    /// [`RenderImage::from_animation`].
+    pub max_retained_animation_bytes: u64,
 }
 
 impl Default for ImageDecodeLimits {
@@ -43,6 +55,7 @@ impl Default for ImageDecodeLimits {
         Self {
             max_image_bytes: 512 * 1024 * 1024,
             max_frame_bytes: 128 * 1024 * 1024,
+            max_retained_animation_bytes: 20 * 1024 * 1024,
         }
     }
 }
@@ -157,6 +170,10 @@ impl BgraImage {
     /// Whether the colors are already multiplied by their alpha.
     pub fn is_premultiplied(&self) -> bool {
         self.premultiplied
+    }
+
+    pub(crate) fn shared_pixels(&self) -> &Arc<Vec<u8>> {
+        &self.pixels
     }
 
     /// Takes ownership of premultiplied BGRA8 pixels and leaves them premultiplied, which is how windows draw them.
@@ -279,6 +296,23 @@ enum ImageData {
         size: Size<DevicePixels>,
         frame: OnceLock<ImageFrame>,
     },
+    Streamed {
+        first: ImageFrame,
+        stream: AnimationStream,
+    },
+}
+
+/// The frames of a [`RenderImage`] that are kept in memory.
+#[derive(Clone, Copy, Debug)]
+pub enum RenderImageFrames<'a> {
+    /// Every frame, in playback order.
+    Retained(&'a [ImageFrame]),
+    /// The first frame of an animation too large to keep in memory. [`img`](crate::img) decodes
+    /// the others as it plays.
+    Streamed {
+        /// The first frame.
+        first: &'a ImageFrame,
+    },
 }
 
 impl PartialEq for RenderImage {
@@ -312,16 +346,61 @@ impl RenderImage {
 
     /// Create a still image or animation in playback order.
     pub fn from_frames(data: impl IntoIterator<Item = ImageFrame>) -> Self {
-        Self::from_frame_data(data.into_iter().collect(), None)
+        Self::from_data(ImageData::Frames(data.into_iter().collect()), None)
     }
 
-    fn from_frame_data(data: SmallVec<[ImageFrame; 1]>, repeat_count: Option<u32>) -> Self {
+    /// Decode an animation. This keeps every frame if together they need at most
+    /// `max_retained_bytes`. Otherwise it keeps the first frame, and [`img`](crate::img) decodes
+    /// the others on background threads as it plays.
+    ///
+    /// Each call to `open` must yield the same frames from the beginning. Playback calls it again
+    /// for every loop, and after the image has not been painted for a while.
+    ///
+    /// Returns an error if loading reaches one, if there are no frames or if their sizes differ.
+    /// An error reached only during playback is logged and ends the current loop.
+    pub fn from_animation<I>(
+        max_retained_bytes: u64,
+        open: impl Fn() -> Result<I> + Send + Sync + 'static,
+    ) -> Result<Self>
+    where
+        I: Iterator<Item = Result<ImageFrame>> + Send + 'static,
+    {
+        let mut frames = open()?;
+        let first = frames.next().context("animation has no frames")??;
+        let size = first.size();
+        let mut retained_bytes = first.as_bytes().len() as u64;
+        let mut retained = SmallVec::from_buf([first]);
+        for frame in frames {
+            let frame = frame?;
+            animation::ensure_frame_size(&frame, size)?;
+            retained_bytes += frame.as_bytes().len() as u64;
+            if retained_bytes > max_retained_bytes {
+                let first = retained.swap_remove(0);
+                let stream = AnimationStream::new(&first, open);
+                return Ok(Self::from_data(ImageData::Streamed { first, stream }, None));
+            }
+            retained.push(frame);
+        }
+        Ok(Self::from_data(ImageData::Frames(retained), None))
+    }
+
+    /// Limits how often an animation returns to its first frame. It then stays at its last one.
+    #[cfg(feature = "image")]
+    fn with_repeat_count(mut self, repeat_count: Option<u32>) -> Self {
+        self.repeat_count = repeat_count;
+        if let ImageData::Streamed { stream, .. } = &mut self.data {
+            stream.repeat_count = repeat_count;
+        }
+        self
+    }
+
+    fn from_data(data: ImageData, repeat_count: Option<u32>) -> Self {
         Self {
             id: ImageId::next(),
             layout_size: ImageLayoutSize::RasterScale(1.0),
             svg: None,
             repeat_count,
-            data: ImageData::Frames(data),
+            data,
         }
     }
 
@@ -353,7 +432,8 @@ impl RenderImage {
         Self::from_frames(std::iter::repeat_n(frame, frame_count))
     }
 
-    /// Convert this image into a byte slice.
+    /// Get the pixels of a frame kept in memory, which is only the first one for a
+    /// [streamed](RenderImageFrames::Streamed) animation.
     ///
     /// The bitmap of a vector SVG is rasterized by the first call.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
@@ -369,6 +449,7 @@ impl RenderImage {
                     .get_or_init(|| document.rasterize_scaled(*raster_scale))
                     .as_bytes()
             }),
+            ImageData::Streamed { first, .. } => (frame_index == 0).then(|| first.as_bytes()),
         }
     }
 
@@ -379,6 +460,7 @@ impl RenderImage {
                 .get(frame_index)
                 .is_some_and(|frame| frame.image.premultiplied),
             ImageData::Svg { .. } => false,
+            ImageData::Streamed { first, .. } => frame_index == 0 && first.image.premultiplied,
         }
     }
 
@@ -387,6 +469,7 @@ impl RenderImage {
         match &self.data {
             ImageData::Frames(frames) => Some(&frames.get(frame_index)?.image.pixels),
             ImageData::Svg { .. } => None,
+            ImageData::Streamed { first, .. } => (frame_index == 0).then_some(&first.image.pixels),
         }
     }
 
@@ -394,10 +477,12 @@ impl RenderImage {
         match &self.data {
             ImageData::Frames(frames) => frames.get(frame_index).map(ImageFrame::size),
             ImageData::Svg { size, .. } => (frame_index == 0).then_some(*size),
+            ImageData::Streamed { first, .. } => (frame_index == 0).then(|| first.size()),
         }
     }
 
-    /// Get the size of this image, in pixels.
+    /// Get the size of a frame kept in memory, in pixels. All frames of a
+    /// [streamed](RenderImageFrames::Streamed) animation have the size of the first one.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
         self.frame_size(frame_index).unwrap_or_default()
     }
@@ -415,20 +500,68 @@ impl RenderImage {
         }
     }
 
-    /// Get the delay of this frame from the previous
+    /// Get how long to show a frame kept in memory, which is only the first one for a
+    /// [streamed](RenderImageFrames::Streamed) animation.
     pub fn frame_duration(&self, frame_index: usize) -> Duration {
         let delay = match &self.data {
             ImageData::Frames(frames) => frames.get(frame_index).map(|frame| frame.delay),
             ImageData::Svg { .. } => (frame_index == 0).then_some(Duration::ZERO),
+            ImageData::Streamed { first, .. } => (frame_index == 0).then_some(first.delay),
         };
         delay.unwrap_or(Duration::from_millis(100))
     }
 
-    /// Get the number of frames for this image.
+    /// Get the number of frames kept in memory, which is 1 for a streamed animation.
+    #[deprecated(
+        since = "0.4.0",
+        note = "counts only the frames kept in memory, use frames or is_animated instead"
+    )]
     pub fn frame_count(&self) -> usize {
+        self.retained_frame_count()
+    }
+
+    pub(crate) fn retained_frame_count(&self) -> usize {
         match &self.data {
             ImageData::Frames(frames) => frames.len(),
-            ImageData::Svg { .. } => 1,
+            ImageData::Svg { .. } | ImageData::Streamed { .. } => 1,
+        }
+    }
+
+    /// Get the frames kept in memory, and whether those are all of them.
+    ///
+    /// The bitmap of a vector SVG is rasterized by the first call.
+    pub fn frames(&self) -> RenderImageFrames<'_> {
+        match &self.data {
+            ImageData::Frames(frames) => RenderImageFrames::Retained(frames),
+            ImageData::Svg {
+                document,
+                raster_scale,
+                size: _,
+                frame,
+            } => RenderImageFrames::Retained(std::slice::from_ref(
+                frame.get_or_init(|| document.rasterize_scaled(*raster_scale)),
+            )),
+            ImageData::Streamed { first, .. } => RenderImageFrames::Streamed { first },
+        }
+    }
+
+    /// Whether this image has more than one frame, in memory or streamed.
+    pub fn is_animated(&self) -> bool {
+        self.stream().is_some() || self.retained_frame_count() > 1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_frames(&self) -> &[ImageFrame] {
+        match self.frames() {
+            RenderImageFrames::Retained(frames) => frames,
+            RenderImageFrames::Streamed { first } => std::slice::from_ref(first),
+        }
+    }
+
+    pub(crate) fn stream(&self) -> Option<&AnimationStream> {
+        match &self.data {
+            ImageData::Frames(_) | ImageData::Svg { .. } => None,
+            ImageData::Streamed { first: _, stream } => Some(stream),
         }
     }
 }
@@ -445,7 +578,6 @@ impl fmt::Debug for RenderImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context as _;
 
     #[test]
     fn transparent_readback_matches_each_channel_at_every_alpha() {
@@ -505,7 +637,7 @@ mod tests {
     #[test]
     fn empty_render_image_does_not_panic() {
         let image = RenderImage::from_frames([]);
-        assert_eq!(image.frame_count(), 0);
+        assert!(image.retained_frames().is_empty());
         assert_eq!(image.size(0), Size::default());
         assert_eq!(image.as_bytes(0), None);
         assert_eq!(image.render_size(0), Size::default());

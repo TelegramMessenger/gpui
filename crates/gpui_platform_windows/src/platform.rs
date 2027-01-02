@@ -77,8 +77,9 @@ const MAX_PAINT_DELAY: Duration = Duration::from_millis(10);
 /// How long another program can take to hand over copied files that aren't on disk.
 const FILES_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// How long foreground tasks run before the UI thread returns to native messages.
-const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(10);
+/// How long foreground tasks run before the UI thread returns to native messages:
+/// half a frame at 120 Hz.
+const FOREGROUND_SLICE_BUDGET: Duration = Duration::from_millis(4);
 
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
@@ -1583,15 +1584,16 @@ impl WindowsPlatformInner {
     }
 
     fn handle_end_session(&self) -> Option<isize> {
+        if self.shutting_down.get() {
+            return Some(0);
+        }
         let shutdown_completed = self.state.callbacks.quit.with(|callback| callback());
         log::logger().flush();
-        if shutdown_completed == Some(true) {
-            std::process::exit(0);
-        }
+        self.shutting_down.set(shutdown_completed == Some(true));
 
-        // Shutdown couldn't run synchronously, since the AppCell is already borrowed.
-        // Windows may terminate the application as soon as we return from this handler, but if we post a WM_QUIT message now,
-        // we may get to gracefully shut down the app before we're terminated by the OS.
+        // Windows may end the process as soon as this handler returns, which is why the quit
+        // handlers run above if they can. They can't while the app is borrowed. Leaving the
+        // message loop runs them then, and drops the app's state in either case.
         self.foreground.post_quit(0);
         Some(0)
     }
@@ -2713,6 +2715,120 @@ mod tests {
         Ok(())
     }
 
+    /// Runs in a child process, where the parent can tell a return from an early exit.
+    #[test]
+    fn ending_the_session_drops_the_app() -> anyhow::Result<()> {
+        use std::{cell::Cell, rc::Rc};
+
+        use futures::channel::oneshot;
+        use gpui::{Application, Global};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SendMessageW, WM_ENDSESSION},
+        };
+
+        const CHILD: &str = "GPUI_END_SESSION_CHILD";
+        const COMPLETED: &str = "session end dropped the app";
+
+        struct AppState {
+            _held: Rc<()>,
+        }
+        impl Global for AppState {}
+
+        if std::env::var_os(CHILD).is_none() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test has no GPUI executor to wait on"
+            )]
+            let output = gpui_util::new_std_command(std::env::current_exe()?)
+                .args(["ending_the_session_drops_the_app", "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success() && stdout.contains(COMPLETED),
+                "child exited with {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return Ok(());
+        }
+
+        for during_update in [true, false] {
+            let platform = Rc::new(super::WindowsPlatform::new(true)?);
+            let weak_platform = Rc::downgrade(&platform);
+            let handle = platform.handle;
+            let held = Rc::new(());
+            let quits = Rc::new(Cell::new(0));
+            // Keeps a foreground task parked until the platform drops it.
+            let (_wake, parked) = oneshot::channel::<()>();
+            Application::with_platform(platform).run({
+                let held = held.clone();
+                let quits = quits.clone();
+                move |cx| {
+                    cx.set_global(AppState {
+                        _held: held.clone(),
+                    });
+                    cx.on_app_quit(move |_| {
+                        quits.set(quits.get() + 1);
+                        async {}
+                    })
+                    .detach();
+                    cx.foreground_executor()
+                        .spawn(async move {
+                            let _held = held;
+                            parked.await.ok();
+                        })
+                        .detach();
+                    cx.spawn(async move |cx| {
+                        // SAFETY: Sends scalar values to this thread's live platform window.
+                        let end_session = || unsafe {
+                            SendMessageW(handle, WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0)))
+                        };
+                        // Every top-level window gets the message, and Windows can repeat it.
+                        for _ in 0..2 {
+                            if during_update {
+                                cx.update(|_| end_session());
+                            } else {
+                                end_session();
+                            }
+                        }
+                    })
+                    .detach();
+                }
+            });
+            assert_eq!(quits.get(), 1, "quit handlers run once");
+            assert_eq!(Rc::strong_count(&held), 1, "app state retained");
+            assert!(weak_platform.upgrade().is_none(), "platform retained");
+        }
+        println!("{COMPLETED}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_yielding_task_gets_a_turn_for_each_resize_tick() -> anyhow::Result<()> {
+        use std::{cell::Cell, future::poll_fn, rc::Rc, task::Poll, time::Duration};
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let polls = Rc::new(Cell::new(0));
+        let _task = platform.foreground_executor.spawn(poll_fn({
+            let polls = polls.clone();
+            move |cx| {
+                polls.set(polls.get() + 1);
+                if polls.get() == 10 {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }));
+        for tick in 1..=3 {
+            platform.inner.foreground.drain_during_resize(Duration::MAX);
+            assert_eq!(polls.get(), tick);
+        }
+        Ok(())
+    }
+
     #[test]
     fn moving_a_window_leaves_queued_work_for_later() -> anyhow::Result<()> {
         use std::{cell::Cell, rc::Rc, time::Instant};
@@ -2802,13 +2918,17 @@ mod tests {
 
         use anyhow::Context as _;
         use gpui::{AppContext, Application, Empty, WindowOptions};
-        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{IsWindow, SendMessageW, WM_ENDSESSION},
+        };
 
         use super::WindowsPlatform;
 
         enum QuitScenario {
             OpenWindow,
             OpenWindowAndBusyTask,
+            SessionEndsDuringShutdown,
             ClosingWindowWithDialog,
         }
 
@@ -2816,6 +2936,8 @@ mod tests {
         for scenario in [
             QuitScenario::OpenWindow,
             QuitScenario::OpenWindowAndBusyTask,
+            // A quit this leaves behind would end the next app on this thread.
+            QuitScenario::SessionEndsDuringShutdown,
             QuitScenario::ClosingWindowWithDialog,
         ] {
             let platform = Rc::new(WindowsPlatform::for_window_tests()?);
@@ -2849,6 +2971,30 @@ mod tests {
                                         .spawn(poll_fn(|cx| {
                                             cx.waker().wake_by_ref();
                                             Poll::<()>::Pending
+                                        }))
+                                        .detach();
+                                    None
+                                }
+                                QuitScenario::SessionEndsDuringShutdown => {
+                                    let handle = platform.handle;
+                                    let platform = platform.inner.clone();
+                                    cx.foreground_executor()
+                                        .spawn(poll_fn(move |cx| {
+                                            if !platform.shutting_down.get() {
+                                                cx.waker().wake_by_ref();
+                                                return Poll::Pending;
+                                            }
+                                            // SAFETY: Sends scalar values to this thread's live
+                                            // platform window.
+                                            unsafe {
+                                                SendMessageW(
+                                                    handle,
+                                                    WM_ENDSESSION,
+                                                    Some(WPARAM(1)),
+                                                    Some(LPARAM(0)),
+                                                )
+                                            };
+                                            Poll::Ready(())
                                         }))
                                         .detach();
                                     None

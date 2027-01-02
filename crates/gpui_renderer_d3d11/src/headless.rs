@@ -73,9 +73,13 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
     fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
         #[cfg(feature = "bench-support")]
         let frame = self.gpu_frame_profiler.begin_frame()?;
-        self.render(scene, size)?;
+        let rendered = self.render(scene, size);
         #[cfg(feature = "bench-support")]
-        self.gpu_frame_profiler.end_frame(frame)?;
+        match &rendered {
+            Ok(()) => self.gpu_frame_profiler.end_frame(frame)?,
+            Err(_) => self.gpu_frame_profiler.discard_frame(frame),
+        }
+        rendered?;
         // Submit the frame without waiting for it, like presenting a window would.
         self.renderer.flush();
         Ok(())
@@ -148,7 +152,7 @@ mod profiler {
         /// Frames whose queries haven't been read yet, in submission order.
         pending: VecDeque<FrameQueries>,
         /// Read queries, reused by later frames.
-        free: Vec<FrameQueries>,
+        pub(super) free: Vec<FrameQueries>,
         stats: gpui::GpuStats,
     }
 
@@ -168,7 +172,7 @@ mod profiler {
                 None => self.create_frame_queries()?,
             };
             // SAFETY: the queries were created on this context's device, and every
-            // `Begin` is paired with an `End` in `end_frame`.
+            // `Begin` is paired with an `End` in `end_queries`.
             unsafe {
                 self.device_context.Begin(&frame.disjoint);
                 self.device_context.End(&frame.start);
@@ -177,13 +181,23 @@ mod profiler {
             Ok(frame)
         }
 
-        pub(super) fn end_frame(&mut self, frame: FrameQueries) -> Result<()> {
+        /// Ends the queries of a frame that failed to render, without recording its stats.
+        pub(super) fn discard_frame(&mut self, frame: FrameQueries) {
+            self.end_queries(&frame);
+            self.free.push(frame);
+        }
+
+        fn end_queries(&self, frame: &FrameQueries) {
             // SAFETY: `begin_frame` began these queries on this context.
             unsafe {
                 self.device_context.End(&frame.statistics);
                 self.device_context.End(&frame.end);
                 self.device_context.End(&frame.disjoint);
             }
+        }
+
+        pub(super) fn end_frame(&mut self, frame: FrameQueries) -> Result<()> {
+            self.end_queries(&frame);
             self.pending.push_back(frame);
             // Read what has finished so a long measurement doesn't keep every
             // frame's queries alive.
@@ -1055,6 +1069,23 @@ mod tests {
         let stats = renderer.take_gpu_stats()?;
         assert!(stats.frame_times.is_empty());
         assert!(stats.vertex_shader_invocations.is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "bench-support")]
+    #[test]
+    fn a_failed_frame_ends_its_queries_and_is_not_measured() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        assert!(
+            renderer
+                .render_scene(&Scene::default(), device_size(0, 32))
+                .is_err()
+        );
+        assert_eq!(renderer.gpu_frame_profiler.free.len(), 1);
+
+        renderer.render_scene(&Scene::default(), device_size(32, 32))?;
+        let stats = renderer.take_gpu_stats()?;
+        assert_eq!(stats.vertex_shader_invocations.len(), 1);
         Ok(())
     }
 }

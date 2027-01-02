@@ -42,10 +42,11 @@ use std::{
     cmp::Reverse,
     collections::VecDeque,
     ffi::OsString,
-    future,
+    fmt, future,
     marker::PhantomData,
     mem::DropGuard,
     ops::{Deref, DerefMut},
+    panic::Location,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
@@ -97,8 +98,9 @@ use crate::{
     window::{PromptBuilder, WindowInvalidator},
 };
 
-/// The duration for which native applications wait for futures returned from
-/// [Context::on_app_quit] before fully quitting.
+/// How long native applications wait by default for futures returned from
+/// [`App::on_app_quit`] before fully quitting. Change it with
+/// [`Application::with_shutdown_timeout`] or [`App::set_shutdown_timeout`].
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Configuration and platform resources for an application. [`Self::run`] or
@@ -112,6 +114,7 @@ pub struct Application {
     http_client: Arc<dyn HttpClient>,
     restart_arguments: Vec<OsString>,
     quit_mode: QuitMode,
+    shutdown_timeout: Duration,
     accessibility_force_disabled: bool,
     reopen: Cell<Option<Box<dyn FnMut(&mut App)>>>,
 }
@@ -215,6 +218,7 @@ impl Application {
             http_client: Arc::new(NullHttpClient),
             restart_arguments: Vec::new(),
             quit_mode: QuitMode::default(),
+            shutdown_timeout: SHUTDOWN_TIMEOUT,
             accessibility_force_disabled: false,
             reopen: Cell::new(None),
         }
@@ -280,6 +284,13 @@ impl Application {
         self
     }
 
+    /// Sets how long quitting waits for the futures returned from [`App::on_app_quit`].
+    /// By default, this is [`SHUTDOWN_TIMEOUT`]. See [`App::set_shutdown_timeout`].
+    pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
+        self
+    }
+
     /// Sets the windowing mode the app starts in. See [`App::request_windowing`].
     ///
     /// Defaults to windowed. On Linux, the default environment is the process's own, and the app
@@ -293,6 +304,10 @@ impl Application {
 
     /// Start the application. The provided callback will be called once the
     /// app is fully launched.
+    ///
+    /// On Linux, macOS and Windows, this returns when the application quits, with the state it
+    /// owned dropped. iOS ends the process without returning. Any system can also end it early,
+    /// such as during a logout, so do required cleanup in [`App::on_app_quit`].
     ///
     /// On WebAssembly, this returns immediately and retains the app for the lifetime
     /// of the Wasm instance. Use [`Self::run_embedded`] to control its lifetime explicitly.
@@ -451,6 +466,30 @@ type MissingGlyphCallback = Box<dyn FnMut(&[MissingGlyph], &mut App) + 'static>;
 pub(crate) type KeystrokeObserver =
     Box<dyn FnMut(&KeystrokeEvent, &mut Window, &mut App) -> bool + 'static>;
 type QuitHandler = Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>;
+
+struct QuitObserver {
+    registered_at: &'static Location<'static>,
+    handler: QuitHandler,
+}
+
+/// Something that quitting waits for.
+#[derive(Debug, PartialEq)]
+enum QuitWork {
+    Handler(&'static Location<'static>),
+    #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
+    HangMonitorFlush,
+}
+
+impl fmt::Display for QuitWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Handler(registered_at) => write!(f, "on_app_quit handler at {registered_at}"),
+            #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
+            Self::HangMonitorFlush => f.write_str("hang monitor flush"),
+        }
+    }
+}
+
 type WindowClosedHandler = Box<dyn FnMut(&mut App, WindowId)>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
 type NewEntityListener = Box<dyn FnMut(&AnyEntity, Option<&mut Window>, &mut App) + 'static>;
@@ -1042,7 +1081,7 @@ pub struct App {
     memory_warning_observers: SingleSubscriberSet<Handler>,
     pub(crate) release_listeners: SubscriberSet<EntityId, ReleaseListener>,
     pub(crate) global_observers: SubscriberSet<TypeId, Handler>,
-    quit_observers: SingleSubscriberSet<QuitHandler>,
+    quit_observers: SingleSubscriberSet<QuitObserver>,
     restart_observers: SingleSubscriberSet<Handler>,
     window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
     /// Closed windows that `window_closed_observers` still have to be told about.
@@ -1109,6 +1148,7 @@ pub struct App {
     pending_windows: Rc<PendingWindows>,
     /// Releases entities that are dropped while no update is running.
     idle_drops_task: Option<Task<()>>,
+    shutdown_timeout: Duration,
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
     // Otherwise it may report false positives.
@@ -1134,6 +1174,7 @@ impl App {
             http_client,
             restart_arguments,
             quit_mode,
+            shutdown_timeout,
             accessibility_force_disabled,
             reopen,
         } = application;
@@ -1229,6 +1270,7 @@ impl App {
                 quit_mode,
                 pending_windows: Rc::default(),
                 idle_drops_task: None,
+                shutdown_timeout,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 synced_animation_epoch,
@@ -1393,35 +1435,50 @@ impl App {
 
     /// Quit the application gracefully.
     ///
-    /// Native applications give handlers registered with [`Context::on_app_quit`]
-    /// [`SHUTDOWN_TIMEOUT`] to complete. WebAssembly runs them asynchronously as best-effort cleanup
-    /// because its event-loop thread cannot block.
+    /// Native applications give handlers registered with [`App::on_app_quit`] until the
+    /// [shutdown timeout](Self::set_shutdown_timeout) to complete. WebAssembly runs them
+    /// asynchronously as best-effort cleanup because its event-loop thread cannot block.
     pub fn shutdown(&mut self) {
+        let unfinished = self.run_quit_handlers();
+        if !unfinished.is_empty() {
+            log::error!(
+                "timed out waiting on app_will_quit after {:?}, unfinished: {}",
+                self.shutdown_timeout,
+                unfinished.iter().join(", ")
+            );
+        }
+    }
+
+    /// Closes all windows, waits for the quit handlers and returns what didn't finish in time.
+    fn run_quit_handlers(&mut self) -> Vec<QuitWork> {
+        let mut pending: Vec<(QuitWork, LocalBoxFuture<'static, ()>)> = Vec::new();
+
         // Requested first so the final hang poll overlaps with the quit
-        // handlers. It's awaited alongside them, within `SHUTDOWN_TIMEOUT`.
+        // handlers. It's awaited alongside them, within `shutdown_timeout`.
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
-        let hang_monitor_flush = self
+        if let Some(flushed) = self
             .hang_monitor
             .as_ref()
-            .and_then(|hang_monitor| hang_monitor.request_flush());
-
-        let mut futures: Vec<LocalBoxFuture<'static, ()>> = Vec::new();
-
-        for observer in self.quit_observers.remove() {
-            // An update holds back effects while a handler has a global leased.
-            futures.push(self.update(observer));
-        }
-
-        #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
-        if let Some(flushed) = hang_monitor_flush {
-            futures.push(
+            .and_then(|hang_monitor| hang_monitor.request_flush())
+        {
+            pending.push((
+                QuitWork::HangMonitorFlush,
                 async move {
                     if flushed.await.is_err() {
                         log::warn!("hang monitor exited before flushing");
                     }
                 }
                 .boxed_local(),
-            );
+            ));
+        }
+
+        for QuitObserver {
+            registered_at,
+            handler,
+        } in self.quit_observers.remove()
+        {
+            // An update holds back effects while a handler has a global leased.
+            pending.push((QuitWork::Handler(registered_at), self.update(handler)));
         }
         self.drag = DragState::default();
 
@@ -1432,20 +1489,37 @@ impl App {
         self.resources.quitting.set(true);
         let _quitting = DropGuard::new(&self.resources.quitting, |quitting| quitting.set(false));
 
-        let futures = futures::future::join_all(futures);
-        #[cfg(not(target_family = "wasm"))]
-        if self
-            .resources
-            .foreground_executor
-            .block_with_timeout(SHUTDOWN_TIMEOUT, futures)
-            .is_err()
-        {
-            log::error!("timed out waiting on app_will_quit");
-        }
-        #[cfg(target_family = "wasm")]
-        self.resources.foreground_executor.spawn(futures).detach();
+        let unfinished = cfg_select! {
+            target_family = "wasm" => {{
+                let futures = pending.into_iter().map(|(_, future)| future);
+                self.resources
+                    .foreground_executor
+                    .spawn(futures::future::join_all(futures))
+                    .detach();
+                Vec::new()
+            }}
+            _ => {{
+                use std::{future::poll_fn, task::Poll};
 
+                let all_finished = poll_fn(|cx| {
+                    pending.retain_mut(|(_, future)| future.as_mut().poll(cx).is_pending());
+                    if pending.is_empty() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                });
+                // Times out exactly when something is left in `pending`.
+                let _ = self
+                    .resources
+                    .foreground_executor
+                    .block_with_timeout(self.shutdown_timeout, all_finished);
+                // Drops the unfinished futures while the app still counts as quitting.
+                pending.into_iter().map(|(work, _)| work).collect()
+            }}
+        };
         self.idle_drops_task = None;
+        unfinished
     }
 
     /// Get the id of the current keyboard layout
@@ -1864,26 +1938,18 @@ impl App {
             let handle = WindowHandle::new(id);
             match Window::new(handle.into(), options, cx) {
                 Ok(mut window) => {
-                    cx.window_update_stack.push(WindowUpdateEntry {
-                        window_id: id,
-                        display_id: window.display_id(),
-                        pending_image_drops: Vec::new(),
+                    cx.with_window_on_update_stack(&mut window, |window, cx| {
+                        let root_view = build_root_view(window, cx);
+                        window.root.replace(root_view.into());
+                        window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
+
+                        // allow a window to draw at least once before returning
+                        // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
+                        // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
+                        // where DispatchTree::root_node_id asserts on empty nodes
+                        window.draw(cx);
                     });
-                    let root_view = build_root_view(&mut window, cx);
-                    window.root.replace(root_view.into());
-                    window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
-                    // allow a window to draw at least once before returning
-                    // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
-                    // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
-                    // where DispatchTree::root_node_id asserts on empty nodes
-                    window.draw(cx);
-
-                    if let Some(entry) = cx.window_update_stack.pop() {
-                        for image in entry.pending_image_drops {
-                            window.drop_image(image).log_err();
-                        }
-                    }
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));
                     cx.pending_windows.quit_if_none_opens.set(false);
@@ -2602,6 +2668,19 @@ impl App {
         }
     }
 
+    /// Sets how long quitting waits for the futures returned from [`App::on_app_quit`].
+    /// By default, this is [`SHUTDOWN_TIMEOUT`].
+    ///
+    /// All futures share this time, and those that haven't finished by then are dropped.
+    /// Quitting doesn't wait longer than they need. The wait blocks the main thread, so a
+    /// future that needs another foreground task to make progress uses up all of it.
+    ///
+    /// The system can end the process sooner, such as during a logout. Has no effect on the
+    /// web, where quitting doesn't wait.
+    pub fn set_shutdown_timeout(&mut self, timeout: Duration) {
+        self.shutdown_timeout = timeout;
+    }
+
     /// Sets whether the application participates in the system's foreground UI.
     ///
     /// Only has an effect on macOS, where [`Self::request_windowing`] normally sets it. Use this
@@ -2972,7 +3051,8 @@ impl App {
     /// and passes each poll's incidents, including empty polls, to `on_poll`
     /// on that thread. When the app quits, a final poll with
     /// [`HangMonitorPollReason::Flush`] runs during shutdown, concurrently
-    /// with quit handlers and within [`SHUTDOWN_TIMEOUT`], so `on_poll` can
+    /// with quit handlers and within the
+    /// [shutdown timeout](Self::set_shutdown_timeout), so `on_poll` can
     /// deliver batched results.
     ///
     /// # Errors
@@ -3020,23 +3100,19 @@ impl App {
             .spawn_boxed(async move { f(&mut cx).await }.boxed_local())
     }
 
-    /// Spawns the future returned by the given function on the main thread with
-    /// the given priority. The closure will be invoked with [AsyncApp], which
-    /// allows the application state to be accessed across await points.
-    pub fn spawn_with_priority<AsyncFn, R>(&self, priority: Priority, f: AsyncFn) -> Task<R>
+    /// Spawns the future returned by the given function on the main thread, like
+    /// [`Self::spawn`]. The priority is ignored.
+    #[deprecated(
+        since = "0.4.0",
+        note = "priority has no effect on the main thread; use `spawn` instead"
+    )]
+    #[track_caller]
+    pub fn spawn_with_priority<AsyncFn, R>(&self, _priority: Priority, f: AsyncFn) -> Task<R>
     where
         AsyncFn: AsyncFnOnce(&mut AsyncApp) -> R + 'static,
         R: 'static,
     {
-        if self.resources.quitting.get() {
-            debug_panic!("Can't spawn on main thread after on_app_quit")
-        };
-
-        let mut cx = self.to_async();
-
-        self.resources
-            .foreground_executor
-            .spawn_with_priority(priority, async move { f(&mut cx).await }.boxed_local())
+        self.spawn(f)
     }
 
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities
@@ -3377,6 +3453,15 @@ impl App {
         self.propagate_event
     }
 
+    /// Runs a dispatch that starts out propagating, then restores the propagation state of the
+    /// event whose listener started it, if any.
+    pub(crate) fn with_own_propagation<R>(&mut self, dispatch: impl FnOnce(&mut Self) -> R) -> R {
+        let outer_propagate = std::mem::replace(&mut self.propagate_event, true);
+        let result = dispatch(self);
+        self.propagate_event = outer_propagate;
+        result
+    }
+
     /// Event handlers propagate events by default. Call this method to stop dispatching to
     /// event handlers with a lower z-index (mouse) or higher in the tree (keyboard). This is
     /// the opposite of [`Self::propagate`]. It's also possible to cancel a call to [`Self::propagate`] by
@@ -3454,6 +3539,10 @@ impl App {
 
     /// Register a callback to be invoked when the application is about to quit.
     /// It is not possible to cancel the quit event at this point.
+    /// Quitting waits for the returned future up to the
+    /// [shutdown timeout](Self::set_shutdown_timeout). If it doesn't finish, the logged
+    /// error names the place this was called from.
+    #[track_caller]
     pub fn on_app_quit<Fut>(
         &self,
         mut on_quit: impl FnMut(&mut App) -> Fut + 'static,
@@ -3461,10 +3550,10 @@ impl App {
     where
         Fut: 'static + Future<Output = ()>,
     {
-        self.quit_observers.insert(Box::new(move |cx| {
-            let future = on_quit(cx);
-            future.boxed_local()
-        }))
+        self.quit_observers.insert(QuitObserver {
+            registered_at: Location::caller(),
+            handler: Box::new(move |cx| on_quit(cx).boxed_local()),
+        })
     }
 
     /// Register a callback to be invoked when the application is about to restart.
@@ -3746,6 +3835,27 @@ impl App {
         }
     }
 
+    /// Runs `update` with `window` as the current window. Anything that can run application code
+    /// with a window that isn't stored in `windows` must go through here, so that entities created
+    /// meanwhile belong to the window and images dropped meanwhile leave its atlas.
+    fn with_window_on_update_stack(
+        &mut self,
+        window: &mut Window,
+        update: impl FnOnce(&mut Window, &mut App),
+    ) {
+        self.window_update_stack.push(WindowUpdateEntry {
+            window_id: window.handle.id,
+            display_id: window.display_id(),
+            pending_image_drops: Vec::new(),
+        });
+        update(window, self);
+        if let Some(entry) = self.window_update_stack.pop() {
+            for image in entry.pending_image_drops {
+                window.drop_image(image).log_err();
+            }
+        }
+    }
+
     #[inline(never)]
     fn update_window_erased(
         &mut self,
@@ -3760,17 +3870,9 @@ impl App {
 
             let root_view = window.root.clone().unwrap();
 
-            cx.window_update_stack.push(WindowUpdateEntry {
-                window_id: window.handle.id,
-                display_id: window.display_id(),
-                pending_image_drops: Vec::new(),
+            cx.with_window_on_update_stack(&mut window, |window, cx| {
+                update(Some((root_view, window, cx)));
             });
-            update(Some((root_view, &mut window, cx)));
-            if let Some(entry) = cx.window_update_stack.pop() {
-                for image in entry.pending_image_drops {
-                    window.drop_image(image).log_err();
-                }
-            }
             fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
                 if window.removed {
                     cx.close_drag_window(window_id);
@@ -4280,6 +4382,45 @@ mod test {
         let child_id = parent.read_with(&target, |child, _| child.entity_id());
         assert_eq!(
             target.with_window(child_id, |window, _| window.window_handle()),
+            Some(window.into())
+        );
+    }
+
+    /// Opening a window draws it once before the window is stored.
+    #[gpui::test]
+    fn entities_created_while_opening_a_window_belong_to_it(cx: &mut TestAppContext) {
+        struct Created;
+        struct CreatesInRender {
+            _built: Entity<Created>,
+            rendered: Option<Entity<Created>>,
+        }
+        impl Render for CreatesInRender {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.rendered.get_or_insert_with(|| cx.new(|_| Created));
+                Empty
+            }
+        }
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|app| {
+            let observed = observed.clone();
+            app.observe_new::<Created>(move |_, window, _| {
+                observed
+                    .borrow_mut()
+                    .push(window.map(|w| w.window_handle()));
+            })
+        });
+        let window = cx.add_window(|_, cx| CreatesInRender {
+            _built: cx.new(|_| Created),
+            rendered: None,
+        });
+        assert_eq!(observed.take(), [Some(window.into()), Some(window.into())]);
+
+        let rendered = window
+            .read_with(cx, |view, _| view.rendered.as_ref().unwrap().entity_id())
+            .unwrap();
+        assert_eq!(
+            cx.with_window(rendered, |window, _| window.window_handle()),
             Some(window.into())
         );
     }
@@ -5368,6 +5509,36 @@ mod test {
 
         // Once from the quit handler and once from releasing the root view.
         assert_eq!(reads.get(), 2);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn quit_handlers_that_time_out_are_reported_by_registration(cx: &mut TestAppContext) {
+        use super::QuitWork;
+
+        let entity = cx.new(|_| ());
+        cx.update(|cx| {
+            cx.on_app_quit(|_| async {}).detach();
+            let first_line = line!() + 1;
+            cx.on_app_quit(|_| std::future::pending()).detach();
+            entity.update(cx, |_, cx| {
+                cx.on_app_quit(|_, _| std::future::pending()).detach();
+            });
+
+            let unfinished = cx.run_quit_handlers();
+            let locations: Vec<_> = unfinished
+                .iter()
+                .map(|work| match work {
+                    QuitWork::Handler(location) => (location.file(), location.line()),
+                    #[cfg(feature = "profiler")]
+                    QuitWork::HangMonitorFlush => panic!("no hang monitor is running"),
+                })
+                .collect();
+            assert_eq!(
+                locations,
+                [(file!(), first_line), (file!(), first_line + 2)]
+            );
+        });
     }
 
     #[cfg(not(target_family = "wasm"))]

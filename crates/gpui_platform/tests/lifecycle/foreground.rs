@@ -3,18 +3,19 @@
 
 use std::{
     cell::{Cell, RefCell},
-    future::poll_fn,
     rc::Rc,
-    task::Poll,
+    time::Duration,
 };
 
-use futures::channel::oneshot;
-use gpui::{AsyncApp, QuitMode};
+use futures::{StreamExt as _, channel::oneshot, stream};
+use gpui::{AsyncApp, QuitMode, yield_now};
 
 /// Enough for the event loop to go to sleep between many of the rounds.
 const ROUNDS: usize = 500;
 /// More than the event loop runs before it returns to the platform.
 const BURST: usize = 50_000;
+/// How long a poll can go on in the loops that check.
+const BUDGET: Duration = Duration::from_millis(4);
 
 pub(crate) fn run_child(completed: &'static str) {
     gpui_platform::headless()
@@ -85,16 +86,28 @@ async fn exercise(cx: &mut AsyncApp) {
     while !idle_ran.get() {
         yields += 1;
         assert!(yields < 64, "idle work was starved by ordinary work");
-        let mut yielded = false;
-        poll_fn(|cx| {
-            if std::mem::replace(&mut yielded, true) {
-                Poll::Ready(())
-            } else {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        })
-        .await;
+        yield_now().await;
     }
     idle.await;
+
+    // Loops that never have to wait let other tasks run.
+    let run_other = || {
+        let ran = Rc::new(Cell::new(false));
+        let other = foreground.spawn({
+            let ran = ran.clone();
+            async move { ran.set(true) }
+        });
+        (ran, other)
+    };
+    let (ran, other) = run_other();
+    while !ran.get() {
+        cx.yield_if_needed(BUDGET).await;
+    }
+    other.await;
+    let (ran, other) = run_other();
+    let mut items = cx.cooperative(stream::repeat(()), BUDGET);
+    while !ran.get() {
+        items.next().await;
+    }
+    other.await;
 }

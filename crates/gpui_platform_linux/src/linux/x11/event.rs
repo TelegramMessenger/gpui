@@ -64,6 +64,11 @@ pub(crate) fn pressed_button_from_mask(button_mask: u32) -> Option<MouseButton> 
     }
 }
 
+/// Whether an event changes the X or Y position, which are the first two valuators.
+pub(crate) fn has_position_change(valuator_mask: &[u32]) -> bool {
+    valuator_mask.first().is_some_and(|bits| bits & 3 != 0)
+}
+
 pub(crate) fn get_valuator_axis_index(
     valuator_mask: &Vec<u32>,
     valuator_number: u16,
@@ -193,5 +198,13 @@ mod tests {
         assert!(get_valuator_axis_index(&vec![0b1010, 0b1], 33) == None);
 
         assert!(get_valuator_axis_index(&vec![0b1010, 0b101], 34) == Some(3));
+    }
+
+    #[test]
+    fn input_masks_can_be_empty() {
+        assert!(!has_position_change(&[]));
+        assert!(!has_position_change(&[1 << 2]));
+        assert!(has_position_change(&[1 << 0]));
+        assert!(has_position_change(&[1 << 1, 0]));
     }
 }

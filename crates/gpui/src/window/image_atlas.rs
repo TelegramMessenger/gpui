@@ -5,6 +5,7 @@ use crate::{
     ImageId, ParsedSvg, PlatformAtlas, RenderImage, RenderImageParams, Size, TextCacheTrimMode,
     TileId, Window, WindowVisibility,
     arena::ArenaTrimMode,
+    assets::{DrawId, StreamedFrame},
     buffer_retention::{BufferRetention, min_capacity_for, shrink_map},
 };
 use anyhow::Result;
@@ -510,7 +511,11 @@ impl WindowImageAtlasCache {
             self.invalidate_hot_tiles();
             return;
         }
-        let frame_count = data.frame_count();
+        let animation_over_budget = match data.retained_frame_count() {
+            _ if data.stream().is_some() => true,
+            0 | 1 => false,
+            count => bytes.saturating_mul(count) > self.max_inactive_bytes,
+        };
         let previous = self.resident_tiles.remove(&key);
         match &previous {
             Some(previous) => self.totals.remove(previous),
@@ -525,8 +530,7 @@ impl WindowImageAtlasCache {
             last_used_frame: self.frame_counter,
             drop_requested: previous.is_some_and(|previous| previous.drop_requested),
             pinned_for_reap: false,
-            animation_over_budget: frame_count > 1
-                && bytes.saturating_mul(frame_count) > self.max_inactive_bytes,
+            animation_over_budget,
         };
         self.totals.add(&resident, sprite_atlas);
         self.resident_tiles.insert(key, resident);
@@ -591,7 +595,7 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
-        for frame_index in 0..data.frame_count() {
+        for frame_index in 0..data.retained_frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
                 frame_index,
@@ -964,14 +968,30 @@ fn premultiply(pixels: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     Cow::Owned(pixels)
 }
 
+pub(super) enum PaintedFrame {
+    Retained(usize),
+    Streamed(StreamedFrame),
+}
+
 impl Window {
+    pub(super) fn image_draw_id(&self) -> DrawId {
+        DrawId {
+            window: self.handle.window_id(),
+            frame: self.image_atlas_cache.frame_counter,
+        }
+    }
+
     /// The atlas tile to paint `image` from, in premultiplied BGRA.
     pub(super) fn image_tile_for_paint(
         &mut self,
         image: &Arc<RenderImage>,
-        frame_index: usize,
+        frame: &PaintedFrame,
         svg_size: Option<Size<DevicePixels>>,
     ) -> Result<Option<AtlasTile>> {
+        let frame_index = match frame {
+            PaintedFrame::Retained(index) => *index,
+            PaintedFrame::Streamed(streamed) => streamed.index,
+        };
         let atlas_generation = self.sprite_atlas.images_generation();
         if let Some(generation) = atlas_generation {
             let key = match svg_size {
@@ -1007,10 +1027,20 @@ impl Window {
                     image_id: image.id,
                     frame_index,
                 };
-                let premultiplied = image.is_premultiplied(frame_index);
+                let (premultiplied, size, shared) = match frame {
+                    PaintedFrame::Retained(index) => (
+                        image.is_premultiplied(*index),
+                        image.size(*index),
+                        image.shared_pixels(*index),
+                    ),
+                    PaintedFrame::Streamed(streamed) => (
+                        streamed.frame.image.is_premultiplied(),
+                        streamed.frame.size(),
+                        Some(streamed.frame.image.shared_pixels()),
+                    ),
+                };
                 let mut tile = None;
-                if let Some(pixels) = image.shared_pixels(frame_index) {
-                    let size = image.size(frame_index);
+                if let Some(pixels) = shared {
                     tile = self
                         .sprite_atlas
                         .share_image(params, size, pixels, premultiplied)?;
@@ -1020,10 +1050,12 @@ impl Window {
                     tile = self
                         .sprite_atlas
                         .get_or_insert_with(params.into(), &mut || {
-                            let bytes = image
-                                .as_bytes(frame_index)
-                                .expect("It's the caller's job to pass a valid frame index");
-                            let size = image.size(frame_index);
+                            let bytes = match frame {
+                                PaintedFrame::Retained(index) => image
+                                    .as_bytes(*index)
+                                    .expect("It's the caller's job to pass a valid frame index"),
+                                PaintedFrame::Streamed(streamed) => streamed.frame.as_bytes(),
+                            };
                             let (size, bytes) =
                                 shrink_to_fit(size, bytes, premultiplied, max_dimension);
                             let bytes = if premultiplied {
@@ -1662,11 +1694,22 @@ impl Window {
                 })
     }
 
-    /// Returns whether every frame of an image is present in the sprite atlas.
+    /// Returns whether every frame of an image is present in the sprite atlas, or any frame of
+    /// a streamed animation.
     #[cfg(any(test, feature = "test-support"))]
     pub fn has_image_atlas_entry(&self, data: &RenderImage) -> bool {
-        data.frame_count() > 0
-            && (0..data.frame_count()).all(|frame| self.has_image_frame_atlas_entry(data.id, frame))
+        if data.stream().is_some() {
+            return self
+                .image_atlas_cache
+                .resident_tiles
+                .iter()
+                .any(|(key, tile)| {
+                    key.image_id() == data.id && self.sprite_atlas.contains(&tile.params.into())
+                });
+        }
+        let frame_count = data.retained_frame_count();
+        frame_count > 0
+            && (0..frame_count).all(|frame| self.has_image_frame_atlas_entry(data.id, frame))
     }
 }
 

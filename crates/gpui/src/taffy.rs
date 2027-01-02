@@ -599,6 +599,11 @@ impl TaffyLayoutEngine {
         self.taffy.total_node_count()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_dirty(&self, id: LayoutId) -> bool {
+        self.taffy.dirty(id.into()).expect(EXPECT_MESSAGE)
+    }
+
     /// Ends a full frame: nodes that weren't requested during it are evicted.
     pub(crate) fn clear(&mut self) {
         self.cache

@@ -359,14 +359,12 @@ fn dispatch_drop_listeners(
     {
         return;
     }
-    cx.dispatch_drag_drop(|value, cx| {
+    cx.dispatch_drag_drop(window, |value, window, cx| {
         for (_, listener) in listeners {
             listener(value, window, cx);
         }
         cx.stop_propagation();
-    })
-    .expect("checked for an active drag of this type above");
-    window.refresh();
+    });
 }
 
 fn record_active_press(
@@ -16411,5 +16409,203 @@ mod tests {
         .unwrap();
 
         assert_eq!(*deltas.borrow(), [0.25]);
+    }
+
+    #[gpui::test]
+    fn a_drop_reaches_every_matching_listener_and_removes_the_preview(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct OtherItem;
+        struct View {
+            accepts_drop: bool,
+            log: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                struct Preview;
+                impl Render for Preview {
+                    fn render(
+                        &mut self,
+                        _: &mut Window,
+                        _: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        div().size(px(10.)).bg(crate::red())
+                    }
+                }
+
+                let accepts_drop = self.accepts_drop;
+                let log = |entry| {
+                    let log = self.log.clone();
+                    move || log.borrow_mut().push(entry)
+                };
+                let (predicate, first, other, second) =
+                    (log("can_drop"), log("first"), log("other"), log("second"));
+                let outer = log("outer");
+                div()
+                    .size_full()
+                    .on_mouse_up(crate::MouseButton::Left, move |_, _, _| outer())
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(20.))
+                            .on_drag(DraggedItem, |_, _, _, cx| cx.new(|_| Preview)),
+                    )
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .can_drop(move |_, _, _| {
+                                predicate();
+                                accepts_drop
+                            })
+                            .on_drop(move |_: &DraggedItem, _, cx| {
+                                assert!(!cx.has_active_drag());
+                                first();
+                            })
+                            .on_drop(move |_: &OtherItem, _, _| other())
+                            .on_drop(move |_: &DraggedItem, _, _| second()),
+                    )
+            }
+        }
+
+        for (accepts_drop, expected) in [
+            (true, &["can_drop", "first", "second"][..]),
+            (false, &["can_drop", "outer"]),
+        ] {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let (_, mut cx) = cx.add_window_view(|_, _| View {
+                accepts_drop,
+                log: log.clone(),
+            });
+            let previews = |cx: &mut VisualTestContext| {
+                cx.run_frame();
+                cx.update(|window, _| window.painted_quads().len())
+            };
+
+            let left = crate::MouseButton::Left;
+            let target = point(px(25.), px(45.));
+            cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+            cx.simulate_mouse_move(target, left, Modifiers::none());
+            assert_eq!(previews(&mut cx), 1);
+
+            // Painting drag-over styles also asks `can_drop`.
+            log.borrow_mut().clear();
+            cx.simulate_mouse_up(target, left, Modifiers::none());
+            assert_eq!(*log.borrow(), expected, "accepts drop: {accepts_drop}");
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            assert_eq!(previews(&mut cx), 0, "accepts drop: {accepts_drop}");
+        }
+    }
+
+    #[gpui::test]
+    fn click_needs_the_release_of_the_pressed_button(cx: &mut TestAppContext) {
+        struct View {
+            aux: bool,
+            clicks: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let aux_clicks = self.clicks.clone();
+                div()
+                    .id("button")
+                    .size_full()
+                    .on_click(move |_, _, _| clicks.borrow_mut().push("click"))
+                    .when(self.aux, |button| {
+                        button.on_aux_click(move |_, _, _| aux_clicks.borrow_mut().push("aux"))
+                    })
+            }
+        }
+
+        let position = point(px(10.), px(10.));
+        let (left, right) = (MouseButton::Left, MouseButton::Right);
+        for (aux, first_release, after_first, after_second) in [
+            (false, right, &[][..], &["click"][..]),
+            (false, left, &["click"], &["click"]),
+            (true, left, &["click"], &["click"]),
+            (true, right, &[], &["click"]),
+        ] {
+            let case = format!("aux: {aux}, first release: {first_release:?}");
+            let clicks = Rc::default();
+            let (_, mut cx) = cx.add_window_view(|_, _| View {
+                aux,
+                clicks: Rc::clone(&clicks),
+            });
+            let second_release = if first_release == left { right } else { left };
+
+            cx.simulate_mouse_down(position, left, Modifiers::none());
+            cx.simulate_mouse_down(position, right, Modifiers::none());
+            cx.simulate_mouse_up(position, first_release, Modifiers::none());
+            assert_eq!(*clicks.borrow(), after_first, "{case}");
+            cx.simulate_mouse_up(position, second_release, Modifiers::none());
+            assert_eq!(*clicks.borrow(), after_second, "{case}");
+        }
+    }
+
+    #[gpui::test]
+    fn release_ends_a_press_the_element_no_longer_handles(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug)]
+        enum Button {
+            Clickable,
+            /// Nothing else needs a hitbox.
+            Inert,
+            Hoverable,
+            Hidden,
+        }
+
+        struct View {
+            button: Button,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let on_click = move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                    clicks.set(clicks.get() + 1);
+                };
+                let button = div().id("button").size(px(20.));
+                div().size_full().child(match self.button {
+                    Button::Clickable => button.on_click(on_click),
+                    Button::Inert => button,
+                    Button::Hoverable => button.on_hover(|_, _, _| {}),
+                    Button::Hidden => button.on_click(on_click).invisible(),
+                })
+            }
+        }
+
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(100.), px(100.));
+        let left = MouseButton::Left;
+        for replacement in [Button::Inert, Button::Hoverable, Button::Hidden] {
+            let clicks = Rc::new(Cell::new(0));
+            let (view, mut cx) = cx.add_window_view(|_, _| View {
+                button: Button::Clickable,
+                clicks: clicks.clone(),
+            });
+            let set_button = |button, cx: &mut VisualTestContext| {
+                view.update(cx, |view, cx| {
+                    view.button = button;
+                    cx.notify();
+                });
+                cx.run_frame();
+            };
+
+            // Released while nothing handles clicks: the press is over.
+            cx.simulate_mouse_down(inside, left, Modifiers::none());
+            set_button(replacement, &mut cx);
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            set_button(Button::Clickable, &mut cx);
+            cx.simulate_mouse_down(outside, left, Modifiers::none());
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            assert_eq!(clicks.get(), 0, "{replacement:?}: pressed elsewhere");
+
+            // Still held when the listener returns: the press continues.
+            cx.simulate_mouse_down(inside, left, Modifiers::none());
+            set_button(replacement, &mut cx);
+            set_button(Button::Clickable, &mut cx);
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            assert_eq!(clicks.get(), 1, "{replacement:?}: still held");
+        }
     }
 }

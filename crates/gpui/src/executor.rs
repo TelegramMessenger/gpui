@@ -1,8 +1,9 @@
 use crate::{App, PlatformDispatcher, platform_scheduler::PlatformScheduler};
-use futures::{FutureExt as _, future::LocalBoxFuture};
+use futures::{FutureExt as _, Stream, future::LocalBoxFuture};
 use gpui_scheduler::{
-    DedicatedBuilder, DedicatedExecutor, Instant, LocalExecutor as SchedulerLocalExecutor,
-    Priority, Scheduler, SystemTime, Task, ThreadPriority, Timer,
+    Cooperative, DedicatedBuilder, DedicatedExecutor, Instant,
+    LocalExecutor as SchedulerLocalExecutor, Priority, Scheduler, SystemTime, Task, ThreadPriority,
+    Timer,
 };
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
 use std::{fmt, future::Future, sync::Arc, time::Duration};
@@ -294,7 +295,15 @@ impl ForegroundExecutor {
         self.inner.spawn(future)
     }
 
-    /// Enqueues the given Task to run on the main thread with the given priority.
+    /// Enqueues the given Task to run on the main thread, like [`Self::spawn`].
+    ///
+    /// The priority is ignored: foreground tasks run in the order they were queued.
+    /// Use [`Self::spawn_when_idle`] for work that can wait, or
+    /// [`BackgroundExecutor::spawn_with_priority`] for work that can leave the main thread.
+    #[deprecated(
+        since = "0.4.0",
+        note = "priority has no effect on the main thread; use `spawn` instead"
+    )]
     #[track_caller]
     pub fn spawn_with_priority<R>(
         &self,
@@ -304,8 +313,7 @@ impl ForegroundExecutor {
     where
         R: 'static,
     {
-        // Priority is ignored for foreground tasks - they run in order on the main thread
-        self.inner.spawn(future)
+        self.spawn(future)
     }
 
     /// On platforms with dedicated support, enqueues the given future to run
@@ -336,6 +344,112 @@ impl ForegroundExecutor {
     /// budget of its own.
     pub fn idle_time_remaining(&self) -> Option<Duration> {
         self.scheduler().idle_time_remaining()
+    }
+
+    /// Lets other tasks on this thread run if this one has already run for at
+    /// least `budget` without a break, and continues right away otherwise. Await it
+    /// in loops whose other `await`s can keep being ready, such as one that reads
+    /// from a channel.
+    ///
+    /// ```
+    /// use gpui::ForegroundExecutor;
+    /// use std::time::Duration;
+    ///
+    /// async fn count_words(lines: Vec<String>, executor: ForegroundExecutor) -> usize {
+    ///     let mut words = 0;
+    ///     for line in lines {
+    ///         executor.yield_if_needed(Duration::from_millis(4)).await;
+    ///         words += line.split_whitespace().count();
+    ///     }
+    ///     words
+    /// }
+    /// ```
+    ///
+    /// An `await` only gives the thread back if it has to wait. Until one does, the
+    /// task keeps running, in a single poll of its future, and nothing else on the
+    /// thread gets a turn. `budget` limits that stretch:
+    ///
+    /// - The time starts at the first `yield_if_needed` or item of a
+    ///   [`Self::cooperative`] stream that the task reaches after it resumes, not
+    ///   at each call. Work before that first check isn't counted, so check at the
+    ///   start of a loop's body.
+    /// - It starts over whenever the task resumes, whether it yielded here or
+    ///   waited for something else.
+    /// - Later checks in the same stretch share that start, and each compares the
+    ///   time since then with its own `budget`.
+    ///
+    /// A check can't interrupt the work between two checks, so the task can run for
+    /// longer than `budget`. On the main thread, a few milliseconds leave most of a
+    /// frame for the rest of the application.
+    ///
+    /// When this yields, the task goes to the back of its queue, and the platform's
+    /// event loop gets to run before the task's next turn. On that turn, it
+    /// continues from here without checking again, so a loop always gets to do some
+    /// work between two yields. That holds even for [`Duration::ZERO`], which yields
+    /// at every check, and if something else in the same task uses up the budget.
+    ///
+    /// This can only measure the executor's own tasks and [`Self::block_on`] calls.
+    /// Outside of both, such as in another crate's `block_on` that wasn't called
+    /// from a task, it never yields.
+    ///
+    /// Yielding can't help while the thread is blocked. In any `block_on`, including
+    /// one that a task calls, it only lets the other parts of the same future run and
+    /// a timeout take effect. This executor's other tasks wait until the call returns.
+    ///
+    /// In tests, this also yields at random before `budget` is used up, as the test
+    /// clock doesn't advance on its own. Run a test with several seeds to check that
+    /// it doesn't depend on when this yields.
+    pub fn yield_if_needed(&self, budget: Duration) -> impl Future<Output = ()> + use<> {
+        self.inner.yield_if_needed(budget)
+    }
+
+    /// Wraps `stream` to do [`Self::yield_if_needed`] with `budget` before each item,
+    /// so that a loop over a stream that always has one can't block the thread.
+    ///
+    /// The loop has to `await` the items. One that polls for them, such as with
+    /// `now_or_never`, doesn't give the thread back when the stream yields.
+    ///
+    /// ```
+    /// use futures::{StreamExt as _, channel::mpsc};
+    /// use gpui::ForegroundExecutor;
+    /// use std::time::Duration;
+    ///
+    /// async fn print_all(messages: mpsc::UnboundedReceiver<String>, executor: ForegroundExecutor) {
+    ///     let mut messages = executor.cooperative(messages, Duration::from_millis(4));
+    ///     while let Some(message) = messages.next().await {
+    ///         println!("{message}");
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Don't wrap each stream of a `select!` loop. The loop only yields once all of
+    /// them do at the same time, so it can run far past `budget`, and further with
+    /// every stream. Use [`Self::yield_if_needed`] at the start of its body instead,
+    /// or merge the streams, such as with `futures::stream::select`, and wrap the
+    /// result.
+    ///
+    /// ```
+    /// use futures::{StreamExt as _, channel::mpsc, select};
+    /// use gpui::ForegroundExecutor;
+    /// use std::time::Duration;
+    ///
+    /// async fn print_both(
+    ///     mut names: mpsc::UnboundedReceiver<String>,
+    ///     mut numbers: mpsc::UnboundedReceiver<u32>,
+    ///     executor: ForegroundExecutor,
+    /// ) {
+    ///     loop {
+    ///         executor.yield_if_needed(Duration::from_millis(4)).await;
+    ///         select! {
+    ///             name = names.select_next_some() => println!("{name}"),
+    ///             number = numbers.select_next_some() => println!("{number}"),
+    ///             complete => break,
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    pub fn cooperative<S: Stream + Unpin>(&self, stream: S, budget: Duration) -> Cooperative<S> {
+        self.inner.cooperative(stream, budget)
     }
 
     /// Block the current thread until the given future resolves.

@@ -286,15 +286,19 @@ impl App {
         Some(result)
     }
 
-    /// Consumes the drag before dispatching drop listeners.
+    /// Consumes the drag before dispatching drop listeners, and redraws the window without the
+    /// preview.
     /// The platform session, if any, remains until the platform ends it.
     pub(crate) fn dispatch_drag_drop(
         &mut self,
-        dispatch: impl FnOnce(&dyn Any, &mut Self),
-    ) -> Option<()> {
-        let drag = self.drag.active.take()?;
-        dispatch(drag.item.value.as_ref(), self);
-        Some(())
+        window: &mut Window,
+        dispatch: impl FnOnce(&dyn Any, &mut Window, &mut Self),
+    ) {
+        let Some(drag) = self.drag.active.take() else {
+            return;
+        };
+        dispatch(drag.item.value.as_ref(), window, self);
+        window.refresh();
     }
 
     pub(crate) fn finish_mouse_drag(&mut self, window: &mut Window) {

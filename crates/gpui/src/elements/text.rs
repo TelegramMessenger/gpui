@@ -2277,6 +2277,7 @@ mod tests {
         AppContext as _, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, InputEvent,
         LineLayout, NoopTextSystem, ParentElement as _, PlatformTextSystem, Render,
         RenderGlyphParams, Styled as _, TestAppContext, TextRenderingMode, div, point, px, size,
+        util::FluentBuilder as _,
     };
 
     #[crate::test]
@@ -3203,6 +3204,7 @@ mod tests {
         layout: TextLayout,
         clicks: Rc<RefCell<Vec<usize>>>,
         hovers: Rc<RefCell<Vec<Option<usize>>>>,
+        disabled: Rc<Cell<bool>>,
     }
 
     impl Render for LinkView {
@@ -3224,8 +3226,10 @@ mod tests {
             container.child(
                 InteractiveText::new("links", text)
                     .on_hover(move |index, _, _, _| hovers.borrow_mut().push(index))
-                    .on_click(self.ranges.clone(), move |index, _, _| {
-                        clicks.borrow_mut().push(index)
+                    .when(!self.disabled.get(), |links| {
+                        links.on_click(self.ranges.clone(), move |index, _, _| {
+                            clicks.borrow_mut().push(index)
+                        })
                     }),
             )
         }
@@ -4662,6 +4666,30 @@ mod tests {
         wait(cx);
         cx.run_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
+    }
+
+    #[crate::test]
+    fn interactive_text_release_while_disabled_ends_press(cx: &mut TestAppContext) {
+        with_links(cx, |links, window, cx| {
+            let first = links.at(1);
+            let set_disabled = |disabled, window: &mut Window, cx: &mut App| {
+                links.disabled.set(disabled);
+                window.draw(cx);
+            };
+            down(window, cx, first, MouseButton::Left);
+            set_disabled(true, window, cx);
+            up(window, cx, first, MouseButton::Left);
+            set_disabled(false, window, cx);
+            down(window, cx, point(px(5.), px(200.)), MouseButton::Left);
+            up(window, cx, first, MouseButton::Left);
+            assert!(links.clicks.borrow().is_empty());
+
+            down(window, cx, first, MouseButton::Left);
+            set_disabled(true, window, cx);
+            set_disabled(false, window, cx);
+            up(window, cx, first, MouseButton::Left);
+            assert_eq!(*links.clicks.borrow(), [0]);
+        });
     }
 
     #[crate::test]

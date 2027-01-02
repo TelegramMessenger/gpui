@@ -47,7 +47,7 @@ use super::{
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     file_drag::FileDrag,
-    get_reply, get_valuator_axis_index, handle_connection_error,
+    get_reply, get_valuator_axis_index, handle_connection_error, has_position_change,
     input_order::{InputOrder, Overdue, Turn},
     modifiers_from_state, pressed_button_from_mask, rewrite_message,
     screen_cover::{self, ScreenCover},
@@ -2761,10 +2761,7 @@ impl X11Client {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 // Scrolling arrives as a motion as well, on axes of its own.
-                let moves_pointer = event
-                    .valuator_mask
-                    .first()
-                    .is_some_and(|axes| axes & 3 != 0);
+                let moves_pointer = has_position_change(&event.valuator_mask);
                 if moves_pointer {
                     state.restore_cursor_after_hide();
                 }
@@ -4696,9 +4693,9 @@ impl X11ClientState {
 // Adapted from:
 // https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
 pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
-    if mode.dot_clock == 0 || mode.htotal == 0 || mode.vtotal == 0 {
-        return Duration::from_millis(16);
-    }
+    // Virtual displays can report made-up timings. An interval of zero would make the refresh loop
+    // spin, and a very long one would freeze the window.
+    const PLAUSIBLE_MICROS: std::ops::RangeInclusive<u64> = 100..=1_000_000;
 
     let mut dots = mode.htotal as u64 * mode.vtotal as u64;
     // Each refresh of an interlaced mode scans half of the lines.
@@ -4708,12 +4705,12 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     if mode.mode_flags.contains(randr::ModeFlag::DOUBLE_SCAN) {
         dots *= 2;
     }
-    let micros = dots * 1_000_000 / mode.dot_clock as u64;
-    if micros == 0 {
-        return Duration::from_millis(16);
-    }
-    log::info!("Refreshing every {}ms", micros / 1_000);
-    Duration::from_micros(micros)
+    let interval = (dots * 1_000_000)
+        .checked_div(u64::from(mode.dot_clock))
+        .filter(|micros| PLAUSIBLE_MICROS.contains(micros))
+        .map_or(Duration::from_millis(16), Duration::from_micros);
+    log::info!("Refreshing every {}ms", interval.as_millis());
+    interval
 }
 
 fn input_turn(event: &Event, atoms: &XcbAtoms) -> Turn {
@@ -4768,17 +4765,11 @@ fn input_turn(event: &Event, atoms: &XcbAtoms) -> Turn {
 /// Whether only the second of two consecutive motions matters. The axes after the first two are
 /// those of scrolling, where every motion counts.
 fn supersedes_motion(motion: &xinput::MotionEvent, last: &xinput::MotionEvent) -> bool {
-    let moves_pointer = |motion: &xinput::MotionEvent| {
-        motion
-            .valuator_mask
-            .first()
-            .is_some_and(|axes| axes & 3 != 0)
-    };
     let scrolls = |motion: &xinput::MotionEvent| {
         let mut axes = motion.valuator_mask.iter().copied();
         axes.next().is_some_and(|axes| axes & !3 != 0) || axes.any(|axes| axes != 0)
     };
-    moves_pointer(motion)
+    has_position_change(&motion.valuator_mask)
         && !scrolls(last)
         && motion.event == last.event
         && motion.sourceid == last.sourceid
@@ -6375,17 +6366,6 @@ mod tests {
     }
 
     #[test]
-    fn mode_refresh_rate_accepts_a_slow_dot_clock() {
-        let mode = randr::ModeInfo {
-            dot_clock: 1_000,
-            htotal: 2200,
-            vtotal: 1125,
-            ..Default::default()
-        };
-        assert_eq!(mode_refresh_rate(&mode), Duration::from_secs(2475));
-    }
-
-    #[test]
     fn fractional_scroll_at_large_valuator_positions() {
         let mut pointer = PointerDeviceState {
             touchpad: false,
@@ -7767,6 +7747,41 @@ mod tests {
             if let Some(ScrollDelta::Lines(lines)) = scrolled.map(|event| event.delta) {
                 assert!(lines.y.is_finite());
             }
+        }
+    }
+
+    #[test]
+    fn refresh_interval_ignores_implausible_modes() {
+        let interval = |dot_clock, htotal, vtotal| {
+            mode_refresh_rate(&randr::ModeInfo {
+                dot_clock,
+                htotal,
+                vtotal,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            interval(148_500_000, 2200, 1125),
+            Duration::from_micros(16_666)
+        );
+        assert_eq!(
+            interval(1_000_000_000, 1000, 1000),
+            Duration::from_millis(1)
+        );
+        for (dot_clock, htotal, vtotal) in [
+            (0, 2200, 1125),
+            (148_500_000, 0, 0),
+            // Less than a frame per 1000 seconds, which rounds down to 0 mHz.
+            (60, 1920, 1080),
+            // More than a million frames per second.
+            (2_000_000, 1, 1),
+            (1, u16::MAX, u16::MAX),
+        ] {
+            assert_eq!(
+                interval(dot_clock, htotal, vtotal),
+                Duration::from_millis(16),
+                "{dot_clock} / ({htotal} * {vtotal})"
+            );
         }
     }
 

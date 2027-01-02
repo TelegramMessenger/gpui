@@ -23,6 +23,7 @@ mod style;
 pub(crate) use style::PendingStylePaint;
 mod tab_reveal;
 mod tab_stop;
+mod timed_redraw;
 mod waiting_text;
 
 pub use a11y::A11ySubtreeBuilder;
@@ -66,6 +67,7 @@ use crate::{
     WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::{AccessRecording, Effect},
     arena::Arena,
+    assets::{PlaybackMode, PlaybackPosition},
     buffer_retention::{BufferRetention, min_capacity_for, shrink_map, shrink_set, shrink_vec},
     element::PathHash,
     elements::{EnclosingGroup, GroupHitbox, GroupHitboxes},
@@ -123,7 +125,9 @@ use frame_records::{
     CheckoutSlot, DeferredDrawId, DragOverHoverBinding, ElementStateId, FrameRecordId,
     FrameRecords, FrameRecordsCheckpoint, FreedRecords, HoverStyleBinding,
 };
-use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
+use image_atlas::{
+    ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, PaintedFrame, WindowImageAtlasCache,
+};
 use native_view::NativeViewState;
 use pointer::Pointer;
 use tab_stop::TabStopMap;
@@ -241,7 +245,7 @@ impl WindowInvalidator {
         if inner.notified_view_ids.insert(entity) {
             inner.notified_views.push(entity);
         }
-        if inner.draw_phase.can_schedule_frame() {
+        if inner.draw_phase.allows_invalidation() {
             #[cfg(feature = "profiler")]
             let dirty_at = Self::record_frame_dirty(&mut inner, || _cx.background_executor().now());
             let became_dirty = !inner.dirty;
@@ -346,9 +350,9 @@ impl WindowInvalidator {
         self.inner.borrow().draw_phase == DrawPhase::None
     }
 
-    /// See [`DrawPhase::can_schedule_frame`].
-    pub(crate) fn can_schedule_frame(&self) -> bool {
-        self.inner.borrow().draw_phase.can_schedule_frame()
+    /// See [`DrawPhase::allows_invalidation`].
+    pub(crate) fn allows_invalidation(&self) -> bool {
+        self.inner.borrow().draw_phase.allows_invalidation()
     }
 
     pub(crate) fn is_paint(&self) -> bool {
@@ -2729,6 +2733,9 @@ pub struct Window {
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
+    /// Wakes the window for [`Self::request_animation_frame_at`] and the time it is due, which can
+    /// be earlier than the first redraw that the rendered frame still asks for.
+    redraw_timer: Option<(Instant, Task<()>)>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -2911,7 +2918,7 @@ pub(crate) enum DrawPhase {
 impl DrawPhase {
     /// Whether a change made in this phase needs another frame, instead of being part of the
     /// current one. The frame is complete when focus listeners run.
-    fn can_schedule_frame(self) -> bool {
+    fn allows_invalidation(self) -> bool {
         match self {
             DrawPhase::None | DrawPhase::Focus => true,
             DrawPhase::Prepaint | DrawPhase::Paint => false,
@@ -4042,7 +4049,7 @@ impl Window {
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
             focus_restores: 0,
-            default_prevented: true,
+            default_prevented: false,
             scroll_gesture: None,
             locked_scroll_axis: None,
             pointer,
@@ -4066,6 +4073,7 @@ impl Window {
             needs_present,
             frame_released,
             scene_animation_interval,
+            redraw_timer: None,
             input_rate_tracker,
             hover_readers: hover_readers::HoverReaders::default(),
             #[cfg(feature = "profiler")]
@@ -4328,7 +4336,7 @@ impl Window {
 
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
     pub fn refresh(&mut self) {
-        if self.invalidator.can_schedule_frame() {
+        if self.invalidator.allows_invalidation() {
             self.invalidate_for_refresh();
         }
     }
@@ -4513,7 +4521,9 @@ impl Window {
                         window.draw(cx).clear(cx);
                     }
                     let node_id = window.focus_node_id_in_rendered_frame(focus_id);
-                    window.dispatch_action_on_node(node_id, action.as_ref(), cx);
+                    window.with_own_event_state(cx, |window, cx| {
+                        window.dispatch_action_on_node(node_id, action.as_ref(), cx)
+                    });
                 })
                 .with_context(|| format!("dispatching action for window {:?}", window.window_id()))
                 .log_err();
@@ -4636,10 +4646,28 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
-        match self.rendered_entity_stack.last().copied() {
+        match self.rendered_view() {
             Some(entity) => self.on_next_frame(move |_, cx| cx.notify(entity)),
             None => self.on_next_frame(|window, _| window.refresh()),
         }
+    }
+
+    /// Schedules a frame to be drawn once `instant` has passed, for elements that know when they
+    /// change next, such as an animation with long frames. The window can stay idle until then.
+    ///
+    /// Like [`Self::request_animation_frame`], this notifies the view being drawn, or refreshes the
+    /// window outside of a view. Use [`BackgroundExecutor::now`](crate::BackgroundExecutor::now)
+    /// for the current time. If `instant` has already passed, the next frame is drawn right away.
+    ///
+    /// The request belongs to what is being drawn. When the view is drawn again for any reason, its
+    /// pending requests are dropped, and the elements that still need a redraw have to ask again.
+    /// An element that only asks while it is painted doesn't wake the window while it is hidden.
+    ///
+    /// This method should only be called as part of element drawing.
+    pub fn request_animation_frame_at(&mut self, instant: Instant) {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let view = self.rendered_view();
+        self.rendered_frame.records.push_timed_redraw(instant, view);
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -4687,13 +4715,16 @@ impl Window {
         })
     }
 
-    /// Spawn the future returned by the given closure on the application thread
-    /// pool, with the given priority. The closure is provided a handle to the
-    /// current window and an `AsyncWindowContext` for use within your future.
+    /// Spawn the future returned by the given closure on the main thread, like
+    /// [`Self::spawn`]. The priority is ignored.
+    #[deprecated(
+        since = "0.4.0",
+        note = "priority has no effect on the main thread; use `spawn` instead"
+    )]
     #[track_caller]
     pub fn spawn_with_priority<AsyncFn, R>(
         &self,
-        priority: Priority,
+        _priority: Priority,
         cx: &App,
         f: AsyncFn,
     ) -> Task<R>
@@ -4701,11 +4732,7 @@ impl Window {
         R: 'static,
         AsyncFn: AsyncFnOnce(&mut AsyncWindowContext) -> R + 'static,
     {
-        let handle = self.handle;
-        cx.spawn_with_priority(priority, async move |app| {
-            let mut async_window_cx = AsyncWindowContext::new_context(app.clone(), handle);
-            f(&mut async_window_cx).await
-        })
+        self.spawn(cx, f)
     }
 
     /// Notify the window that its bounds have changed.
@@ -5330,7 +5357,7 @@ impl Window {
         self.rem_size = rem_size;
         // Views set it while rendering too, which needs no further frame. Cached views have
         // the rem size in their reuse keys, so a frame is enough and a refresh isn't needed.
-        if self.invalidator.can_schedule_frame() {
+        if self.invalidator.allows_invalidation() {
             self.invalidator.set_dirty(
                 true,
                 #[cfg(feature = "profiler")]
@@ -5654,6 +5681,19 @@ impl Window {
         self.snapped_content_mask
     }
 
+    /// Runs a dispatch with its own propagation and default prevention, then restores those of the
+    /// event whose listener started it, if any.
+    fn with_own_event_state<R>(
+        &mut self,
+        cx: &mut App,
+        dispatch: impl FnOnce(&mut Self, &mut App) -> R,
+    ) -> R {
+        let outer_default_prevented = mem::replace(&mut self.default_prevented, false);
+        let result = cx.with_own_propagation(|cx| dispatch(self, cx));
+        self.default_prevented = outer_default_prevented;
+        result
+    }
+
     /// Call to prevent the default action of an event. Currently only used to prevent
     /// parent elements from becoming focused on mouse down.
     pub fn prevent_default(&mut self) {
@@ -5774,6 +5814,9 @@ impl Window {
                 index,
                 count: hitboxes.len(),
             });
+        } else {
+            self.captured_hitbox = self.captured_hitbox();
+            self.captured_element = None;
         }
     }
 
@@ -6166,6 +6209,7 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Focus);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
+        self.schedule_timed_redraw(cx);
         self.schedule_idle_atlas_eviction(cx);
         self.finish_image_atlas_frame(cx);
         self.evict_unused_sprites(image_atlas::SpriteEvictionMode::OnBudgetExceeded, cx);
@@ -6448,7 +6492,7 @@ impl Window {
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
-        if let Some(prompt) = self.prompt.take() {
+        if let Some(prompt) = &self.prompt {
             let mut element = prompt.view.as_ref().clone().into_any_element();
             let prompt_layout_id = element.request_layout(self, cx);
             self.layout_engine
@@ -6457,7 +6501,6 @@ impl Window {
                 .stretch_auto_size_to_fill(prompt_layout_id, root_size, scale_factor);
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
-            self.prompt = Some(prompt);
         }
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
@@ -8776,7 +8819,10 @@ impl Window {
     }
 
     /// Paint an image into the scene for the next frame at the current z-index.
-    /// This method will panic if the frame_index is not valid
+    ///
+    /// `frame_index` counts the frames in [`RenderImage::frames`]. For a
+    /// [streamed](crate::RenderImageFrames::Streamed) animation that is only the first frame, so
+    /// use [`img`](crate::img) to play it. This method will panic if the index is not valid.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     /// Paint an image into `bounds`, positioning and scaling it according to `image_bounds`.
@@ -8790,6 +8836,92 @@ impl Window {
         corner_radii: Corners<Pixels>,
         data: Arc<RenderImage>,
         frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.paint_retained_image(
+            bounds,
+            image_bounds,
+            corner_radii,
+            &data,
+            frame_index,
+            None,
+            grayscale,
+        )
+    }
+
+    /// Paints one of the image's retained frames. Unless it is clipped, redraws at `frame_end`.
+    pub(crate) fn paint_retained_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: &Arc<RenderImage>,
+        frame_index: usize,
+        frame_end: Option<Instant>,
+        grayscale: bool,
+    ) -> Result<()> {
+        let mut next_paint = None;
+        let result = self.paint_image_frame(
+            bounds,
+            image_bounds,
+            corner_radii,
+            data,
+            || {
+                next_paint = frame_end;
+                PaintedFrame::Retained(frame_index)
+            },
+            grayscale,
+        );
+        if let Some(next_paint) = next_paint {
+            self.request_animation_frame_at(next_paint);
+        }
+        result
+    }
+
+    /// Advances a streamed animation and paints its current frame. Unless it is clipped, redraws
+    /// when that frame ends.
+    pub(crate) fn paint_streamed_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: &Arc<RenderImage>,
+        mode: PlaybackMode,
+        grayscale: bool,
+        cx: &App,
+    ) -> Result<()> {
+        let draw = self.image_draw_id();
+        let mut next_paint = None;
+        let result = self.paint_image_frame(
+            bounds,
+            image_bounds,
+            corner_radii,
+            data,
+            || {
+                data.stream()
+                    .and_then(|stream| {
+                        let PlaybackPosition { frame, frame_end } =
+                            stream.advance(mode, draw, cx.background_executor());
+                        next_paint = frame_end;
+                        frame
+                    })
+                    .map_or(PaintedFrame::Retained(0), PaintedFrame::Streamed)
+            },
+            grayscale,
+        );
+        if let Some(next_paint) = next_paint {
+            self.request_animation_frame_at(next_paint);
+        }
+        result
+    }
+
+    fn paint_image_frame(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: &Arc<RenderImage>,
+        frame: impl FnOnce() -> PaintedFrame,
         grayscale: bool,
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
@@ -8825,7 +8957,7 @@ impl Window {
             .svg
             .as_ref()
             .map(|_| image_bounds_snapped.size.map(DevicePixels::from));
-        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
+        let Some(tile) = self.image_tile_for_paint(data, &frame(), svg_size)? else {
             return Ok(());
         };
 
@@ -9199,6 +9331,11 @@ impl Window {
         self.layout_engine.as_ref().unwrap().aux_allocated_bytes()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_layout_dirty(&self, layout_id: LayoutId) -> bool {
+        self.layout_engine.as_ref().unwrap().is_dirty(layout_id)
+    }
+
     /// Compute the layout for the given id within the given available space.
     /// This method is called for its side effect, typically by the framework prior to painting.
     /// After calling it, you can request the bounds of the given layout node id or any descendant.
@@ -9457,7 +9594,12 @@ impl Window {
     /// Get the entity ID for the currently rendering view
     pub fn current_view(&self) -> EntityId {
         self.invalidator.debug_assert_paint_or_prepaint();
-        self.rendered_entity_stack.last().copied().unwrap()
+        self.rendered_view().unwrap()
+    }
+
+    /// The view being drawn, or `None` for an element drawn outside of any view.
+    pub(crate) fn rendered_view(&self) -> Option<EntityId> {
+        self.rendered_entity_stack.last().copied()
     }
 
     #[inline]
@@ -9816,13 +9958,17 @@ impl Window {
     }
 
     /// Dispatch a mouse, keyboard, or touch event on the window.
+    ///
+    /// The result says what the event's listeners decided. If another event is being dispatched
+    /// when this is called, their decisions don't affect it.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        self.with_own_event_state(cx, |window, cx| window.dispatch_event_inner(event, cx))
+    }
+
+    fn dispatch_event_inner(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
-        // A listener can dispatch another event, which must not change how this one goes on.
-        let (outer_propagates, outer_default_prevented) =
-            (cx.is_propagating(), self.default_prevented);
         let update_count_before = self.invalidator.update_count();
         // A wheel, a trackpad or a mouse press takes over from a touch fling. Scrolls with a
         // touch source are the fling's own steps, forwarded by a listener.
@@ -9884,10 +10030,6 @@ impl Window {
                 self.refresh();
             }
         }
-
-        cx.propagate();
-        // Handlers may set this to true by calling `prevent_default`.
-        self.default_prevented = false;
 
         let was_outside = self.pointer_outside();
         // macOS also reports an exit after a drop, when the pointer is still in the window.
@@ -10133,17 +10275,10 @@ impl Window {
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
 
-        let result = DispatchEventResult {
+        DispatchEventResult {
             propagate: cx.is_propagating(),
             default_prevented: self.default_prevented,
-        };
-        self.default_prevented = outer_default_prevented;
-        if outer_propagates {
-            cx.propagate();
-        } else {
-            cx.stop_propagation();
         }
-        result
     }
 
     fn promote_external_drag_to_platform(&mut self, event: &PlatformInput, cx: &mut App) {
@@ -10342,7 +10477,9 @@ impl Window {
             cx.update(move |window, cx| {
                 window.long_press_timer.take();
                 if let Some(gesture) = window.touch_gestures.offer_long_press(touch_id) {
-                    window.dispatch_recognized_touch_gesture(gesture, cx);
+                    window.with_own_event_state(cx, |window, cx| {
+                        window.dispatch_recognized_touch_gesture(gesture, cx)
+                    });
                 }
             })
             .with_context(|| {
@@ -10364,7 +10501,9 @@ impl Window {
 
     fn step_touch_momentum_on_next_frame(&mut self) {
         self.on_next_frame(|window, cx| {
-            window.tick_touch_momentum(cx.background_executor().now(), cx);
+            window.with_own_event_state(cx, |window, cx| {
+                window.tick_touch_momentum(cx.background_executor().now(), cx)
+            });
             if window.touch_gestures.has_momentum() {
                 window.step_touch_momentum_on_next_frame();
             } else {
@@ -10934,26 +11073,27 @@ impl Window {
         };
 
         self.pending_input_changed(cx);
-
-        while !currently_pending.keystrokes.is_empty() {
-            // The previous key can have moved focus or changed key contexts.
-            if self.invalidator.is_dirty() {
-                self.draw(cx).clear(cx);
+        self.with_own_event_state(cx, |window, cx| {
+            while !currently_pending.keystrokes.is_empty() {
+                // The previous key can have moved focus or changed key contexts.
+                if window.invalidator.is_dirty() {
+                    window.draw(cx).clear(cx);
+                }
+                let node_id = window.focus_node_id_in_rendered_frame(window.focus);
+                let dispatch_tree = &window.rendered_frame.dispatch_tree;
+                let (keystrokes, replay) = dispatch_tree.replay_prefix(
+                    currently_pending.keystrokes,
+                    &dispatch_tree.dispatch_path(node_id),
+                );
+                currently_pending.keystrokes = keystrokes;
+                window.replay_pending_input(
+                    replay,
+                    &mut currently_pending.keystrokes,
+                    &mut currently_pending.key_flags,
+                    cx,
+                );
             }
-            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-            let dispatch_tree = &self.rendered_frame.dispatch_tree;
-            let (keystrokes, replay) = dispatch_tree.replay_prefix(
-                currently_pending.keystrokes,
-                &dispatch_tree.dispatch_path(node_id),
-            );
-            currently_pending.keystrokes = keystrokes;
-            self.replay_pending_input(
-                replay,
-                &mut currently_pending.keystrokes,
-                &mut currently_pending.key_flags,
-                cx,
-            );
-        }
+        });
     }
 
     fn finish_dispatch_key_event(
@@ -11343,7 +11483,8 @@ impl Window {
     /// Present a platform dialog.
     /// The provided message will be presented, along with buttons for each answer.
     /// When a button is clicked, the returned Receiver will receive the index of the clicked button.
-    /// При замене диалога, отрисованного в окне GPUI, его канал ответа отменяется.
+    ///
+    /// A prompt rendered by GPUI replaces the window's active one, whose receiver is canceled.
     pub fn prompt<T>(
         &mut self,
         level: PromptLevel,
@@ -12329,6 +12470,7 @@ impl Window {
             .replay_tab_stops(&mut self.rendered_frame.tab_stops);
 
         self.sweep_freed_records(prev_root);
+        self.schedule_timed_redraw(cx);
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
@@ -12893,6 +13035,7 @@ mod tests {
     use futures::channel::oneshot;
     use std::{
         cell::{Cell, RefCell},
+        mem,
         path::PathBuf,
         rc::Rc,
         sync::Arc,
@@ -12901,17 +13044,17 @@ mod tests {
 
     use crate::executor::TaskExt as _;
     use crate::{
-        AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds,
+        AnyElement, AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds,
         ClipboardItem, ContentMask, Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent,
         Empty, Entity, ExternalContent, ExternalContentKinds, ExternalDragPayload, ExternalPaths,
-        FileDragPaths, FileDropEvent, FocusHandle, InputEvent as _, InteractiveElement as _,
-        IntoElement, KeyDownEvent, Keystroke, LongPressEvent, Modifiers, MouseButton,
-        MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point,
-        Render, RequestFrameOptions, ScaledPixels, StatefulInteractiveElement as _,
-        StyleRefinement, Styled, TestAppContext, TextDrag, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        FileDragPaths, FileDropEvent, FocusHandle, HitboxBehavior, InputEvent as _,
+        InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, LongPressEvent, Modifiers,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+        PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
+        StatefulInteractiveElement as _, StyleRefinement, Styled, TestAppContext, TextDrag,
+        ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle,
+        Window, WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
+        prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -17794,6 +17937,142 @@ mod tests {
         assert_eq!(b_focus_count.get(), 1);
     }
 
+    struct FocusStatus {
+        focus_handle: FocusHandle,
+        status: Rc<Cell<&'static str>>,
+        renders: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for FocusStatus {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.borrow_mut().push(self.status.get());
+            div().size_full().track_focus(&self.focus_handle)
+        }
+    }
+
+    struct FocusStatusRoot {
+        child: Option<Entity<FocusStatus>>,
+    }
+
+    impl Render for FocusStatusRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(
+                self.child
+                    .clone()
+                    .map(|child| child.cached(crate::StyleRefinement::default().size_full())),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_notify_in_focus_listener_schedules_frame(cx: &mut TestAppContext) {
+        let renders = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, _| FocusStatusRoot { child: None });
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.run_frame();
+
+        // The child gains focus in the first frame that renders it.
+        window
+            .update(cx, |root, window, cx| {
+                let focus_handle = cx.focus_handle();
+                window.focus(&focus_handle, cx);
+                let child = cx.new(|cx| {
+                    cx.on_focus(&focus_handle, window, |this: &mut FocusStatus, _, cx| {
+                        this.status.set("focused");
+                        cx.notify();
+                    })
+                    .detach();
+                    cx.on_blur(&focus_handle, window, |this: &mut FocusStatus, _, cx| {
+                        this.status.set("blurred");
+                        cx.notify();
+                    })
+                    .detach();
+                    FocusStatus {
+                        focus_handle,
+                        status: Rc::new(Cell::new("new")),
+                        renders: renders.clone(),
+                    }
+                });
+                let observed = observed.clone();
+                cx.observe(&child, move |_, _, _| observed.set(observed.get() + 1))
+                    .detach();
+                root.child = Some(child);
+                cx.notify();
+            })
+            .unwrap();
+        for _ in 0..4 {
+            cx.run_frame();
+        }
+        assert_eq!(*renders.borrow(), ["new", "focused"]);
+        assert_eq!(observed.get(), 1);
+
+        window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+        for _ in 0..4 {
+            cx.run_frame();
+        }
+        assert_eq!(*renders.borrow(), ["new", "focused", "focused", "blurred"]);
+        assert_eq!(observed.get(), 2);
+    }
+
+    #[gpui::test]
+    fn test_refresh_in_focus_lost_listener_schedules_frame(cx: &mut TestAppContext) {
+        let renders = Rc::new(RefCell::new(Vec::new()));
+        let status = Rc::new(Cell::new("focused"));
+        let refresh = Rc::new(Cell::new(false));
+        let focus_handle = cx.update(|cx| cx.focus_handle());
+        let window = cx.add_window(|window, cx| {
+            let unrendered = cx.focus_handle();
+            cx.on_focus_lost(window, {
+                let status = status.clone();
+                let refresh = refresh.clone();
+                move |_, window, cx| {
+                    status.set("lost");
+                    window.focus(&unrendered, cx);
+                    if refresh.get() {
+                        window.refresh();
+                    }
+                }
+            })
+            .detach();
+            FocusStatusRoot {
+                child: Some(cx.new(|_| FocusStatus {
+                    focus_handle: focus_handle.clone(),
+                    status: status.clone(),
+                    renders: renders.clone(),
+                })),
+            }
+        });
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        // Moving focus to an unrendered handle doesn't schedule a frame by itself.
+        for (explicit_refresh, expected) in
+            [(false, vec!["focused"]), (true, vec!["focused", "lost"])]
+        {
+            refresh.set(explicit_refresh);
+            status.set("focused");
+            window
+                .update(cx, |_, window, cx| window.focus(&focus_handle, cx))
+                .unwrap();
+            for _ in 0..4 {
+                cx.run_frame();
+            }
+            renders.borrow_mut().clear();
+
+            window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+            for _ in 0..4 {
+                cx.run_frame();
+            }
+            assert_eq!(*renders.borrow(), expected);
+        }
+    }
+
     #[gpui::test]
     fn focus_restored_after_explicit_blur_is_rendered(cx: &mut TestAppContext) {
         for forward_back in [false, true] {
@@ -20477,6 +20756,199 @@ mod tests {
         let window = cx.add_window(|_, _| EmptyView);
         cx.dispatch_action(window.into(), TraceGlobalAction);
         assert_eq!(calls.take(), [3, 2]);
+    }
+
+    /// A listener that dispatches something else must not change what happens to its own event.
+    #[gpui::test]
+    fn nested_dispatch_keeps_outer_event_state(cx: &mut TestAppContext) {
+        actions!(window_test, [OuterAction, HandledAction, UnhandledAction]);
+
+        #[derive(Clone, Copy, Debug)]
+        enum Nested {
+            HandledAction,
+            UnhandledAction,
+            HandledGlobalAction,
+            UnhandledGlobalAction,
+            HandledKeystroke,
+            UnhandledKeystroke,
+            MouseMove,
+        }
+
+        struct NestedDispatch {
+            focus_handle: FocusHandle,
+            nested: Nested,
+            propagate: bool,
+            prevent_default: bool,
+            nested_handled: Rc<Cell<usize>>,
+            outer_mouse_downs: Rc<Cell<usize>>,
+            outer_actions: Rc<Cell<usize>>,
+        }
+
+        impl Render for NestedDispatch {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let Self {
+                    focus_handle,
+                    nested,
+                    propagate,
+                    prevent_default,
+                    nested_handled,
+                    outer_mouse_downs,
+                    outer_actions,
+                } = self;
+                let (nested, propagate, prevent_default) = (*nested, *propagate, *prevent_default);
+                let count = |counter: &Rc<Cell<usize>>| {
+                    let counter = counter.clone();
+                    move || counter.set(counter.get() + 1)
+                };
+                let (outer_mouse_down, outer_action) =
+                    (count(outer_mouse_downs), count(outer_actions));
+                let handled_action = count(nested_handled);
+                let handled_key = count(nested_handled);
+                let dispatch = {
+                    let focus_handle = focus_handle.clone();
+                    move |window: &mut Window, cx: &mut crate::App| {
+                        if propagate {
+                            cx.propagate();
+                        } else {
+                            cx.stop_propagation();
+                        }
+                        if prevent_default {
+                            window.prevent_default();
+                        }
+                        match nested {
+                            Nested::HandledAction => {
+                                focus_handle.dispatch_action(&HandledAction, window, cx)
+                            }
+                            Nested::UnhandledAction => {
+                                focus_handle.dispatch_action(&UnhandledAction, window, cx)
+                            }
+                            Nested::HandledGlobalAction => cx.dispatch_action(&HandledAction),
+                            Nested::UnhandledGlobalAction => cx.dispatch_action(&UnhandledAction),
+                            Nested::HandledKeystroke => {
+                                window.dispatch_keystroke(Keystroke::parse("x").unwrap(), cx);
+                            }
+                            Nested::UnhandledKeystroke => {
+                                window.dispatch_keystroke(Keystroke::parse("y").unwrap(), cx);
+                            }
+                            Nested::MouseMove => {
+                                window.dispatch_event(
+                                    PlatformInput::MouseMove(MouseMoveEvent::default()),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                };
+                let dispatch_from_action = dispatch.clone();
+                div()
+                    .size_full()
+                    .on_action(move |_: &OuterAction, _, _| outer_action())
+                    .on_action(move |_: &HandledAction, _, _| handled_action())
+                    .on_key_down(move |event, window, cx| {
+                        if event.keystroke.key == "x" {
+                            handled_key();
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    })
+                    // Listens on the window, because nothing is hovered after a nested keystroke.
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            window.on_mouse_event(move |_: &MouseDownEvent, phase, _, _| {
+                                if phase.bubble() {
+                                    outer_mouse_down();
+                                }
+                            });
+                        },
+                    ))
+                    .child(
+                        div()
+                            .size_full()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                dispatch(window, cx)
+                            })
+                            .on_action(move |_: &OuterAction, window, cx| {
+                                dispatch_from_action(window, cx)
+                            })
+                            // Empty, so that clicking doesn't move focus and prevent the default.
+                            .child(div().track_focus(focus_handle)),
+                    )
+            }
+        }
+
+        let global_handled = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let global_handled = global_handled.clone();
+            cx.on_action(move |_: &HandledAction, cx| {
+                global_handled.set(global_handled.get() + 1);
+                cx.stop_propagation();
+            });
+        });
+        for nested in [
+            Nested::HandledAction,
+            Nested::UnhandledAction,
+            Nested::HandledGlobalAction,
+            Nested::UnhandledGlobalAction,
+            Nested::HandledKeystroke,
+            Nested::UnhandledKeystroke,
+            Nested::MouseMove,
+        ] {
+            for (propagate, prevent_default) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let case = format!(
+                    "{nested:?}, propagate: {propagate}, prevent_default: {prevent_default}"
+                );
+                let nested_handled = Rc::new(Cell::new(0));
+                let outer_mouse_downs = Rc::new(Cell::new(0));
+                let outer_actions = Rc::new(Cell::new(0));
+                global_handled.set(0);
+                let window = cx.add_window(|window, cx| {
+                    let focus_handle = cx.focus_handle();
+                    window.focus(&focus_handle, cx);
+                    NestedDispatch {
+                        focus_handle,
+                        nested,
+                        propagate,
+                        prevent_default,
+                        nested_handled: nested_handled.clone(),
+                        outer_mouse_downs: outer_mouse_downs.clone(),
+                        outer_actions: outer_actions.clone(),
+                    }
+                });
+                while cx.run_frame() {}
+
+                let result = cx
+                    .update_window(window.into(), |_, window, cx| {
+                        window.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                position: point(px(5.), px(5.)),
+                                ..Default::default()
+                            }),
+                            cx,
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(result.propagate, propagate, "{case}");
+                assert_eq!(result.default_prevented, prevent_default, "{case}");
+                assert_eq!(outer_mouse_downs.get(), usize::from(propagate), "{case}");
+
+                cx.dispatch_action(window.into(), OuterAction);
+                assert_eq!(outer_actions.get(), usize::from(propagate), "{case}");
+
+                let (in_window, global) = match nested {
+                    Nested::HandledAction | Nested::HandledKeystroke => (2, 0),
+                    Nested::HandledGlobalAction => (0, 2),
+                    Nested::UnhandledAction
+                    | Nested::UnhandledGlobalAction
+                    | Nested::UnhandledKeystroke
+                    | Nested::MouseMove => (0, 0),
+                };
+                assert_eq!(nested_handled.get(), in_window, "{case}");
+                assert_eq!(global_handled.get(), global, "{case}");
+            }
+        }
     }
 
     #[gpui::test]
@@ -24189,6 +24661,176 @@ mod tests {
             );
         }
     }
+
+    type HeardMoves = Rc<RefCell<Vec<&'static str>>>;
+
+    struct CaptureView {
+        render: Box<dyn Fn(usize) -> AnyElement>,
+        redraws: usize,
+    }
+
+    impl Render for CaptureView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            (self.render)(self.redraws)
+        }
+    }
+
+    /// Captures the pointer when pressed, and records the moves it hears while hovered.
+    fn capturing_canvas(
+        name: &'static str,
+        hitbox_element_id: Option<&'static str>,
+        heard: &HeardMoves,
+    ) -> AnyElement {
+        let heard = heard.clone();
+        canvas(
+            move |bounds, window, _| {
+                let insert =
+                    |window: &mut Window| window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                match hitbox_element_id {
+                    Some(id) => window.with_id(id, insert),
+                    None => insert(window),
+                }
+            },
+            move |_, hitbox, window, _| {
+                let id = hitbox.id;
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                    if phase.bubble() && id.is_hovered(window) {
+                        window.capture_pointer(id);
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
+                    if phase.bubble() && id.is_hovered(window) {
+                        heard.borrow_mut().push(name);
+                    }
+                });
+            },
+        )
+        .size(px(20.))
+        .into_any_element()
+    }
+
+    /// Presses at the top left of the window, then drags outside of every element with a redraw
+    /// before each of two moves, and releases. Returns who heard the two moves.
+    fn drag_outside_across_redraws(
+        cx: &mut TestAppContext,
+        heard: &HeardMoves,
+        render: impl Fn(usize) -> AnyElement + 'static,
+    ) -> Vec<&'static str> {
+        let (view, mut cx) = cx.add_window_view(|_, _| CaptureView {
+            render: Box::new(render),
+            redraws: 0,
+        });
+        let outside = point(px(300.), px(300.));
+        cx.run_until_parked_with_frame();
+        cx.simulate_mouse_down(point(px(5.), px(5.)), MouseButton::Left, Default::default());
+        let pressed = cx
+            .update(|window, _| window.captured_hitbox())
+            .expect("the press captures the pointer");
+        heard.borrow_mut().clear();
+
+        for redraw in 1..=2 {
+            view.update(&mut cx, |view, cx| {
+                view.redraws = redraw;
+                cx.notify();
+            });
+            cx.run_until_parked_with_frame();
+            cx.simulate_mouse_move(outside, MouseButton::Left, Default::default());
+            cx.update(|window, _| {
+                assert!(
+                    pressed.is_hovered(window),
+                    "the ID passed to `capture_pointer` stays hovered"
+                );
+            });
+        }
+        let during_capture = mem::take(&mut *heard.borrow_mut());
+
+        cx.simulate_mouse_up(outside, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(outside, None, Default::default());
+        assert_eq!(*heard.borrow(), Vec::<&str>::new(), "released on mouse up");
+        cx.update(|window, _| {
+            assert!(window.captured_hitbox().is_none());
+            assert!(!pressed.is_hovered(window));
+        });
+        during_capture
+    }
+
+    #[gpui::test]
+    fn pointer_capture_follows_a_custom_hitbox_across_redraws(cx: &mut TestAppContext) {
+        let heard = HeardMoves::default();
+        let render_heard = heard.clone();
+        let moves = drag_outside_across_redraws(cx, &heard, move |_| {
+            // The slider's own hitbox doesn't make the canvas ambiguous.
+            div()
+                .id("slider")
+                .size(px(20.))
+                .on_mouse_move(|_, _, _| {})
+                .child(capturing_canvas("handle", None, &render_heard))
+                .into_any_element()
+        });
+        assert_eq!(moves, ["handle", "handle"]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_follows_an_element_with_an_id_across_redraws(cx: &mut TestAppContext) {
+        let heard = HeardMoves::default();
+        let render_heard = heard.clone();
+        let moves = drag_outside_across_redraws(cx, &heard, move |_| {
+            let heard = render_heard.clone();
+            div()
+                .id("handle")
+                .size(px(20.))
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    let handle = window.mouse_hit_test.ids[0];
+                    window.capture_pointer(handle);
+                })
+                .on_mouse_move(move |_, _, _| heard.borrow_mut().push("handle"))
+                // Hitboxes of anonymous children don't make the parent ambiguous.
+                .child(div().mt(px(10.)).size(px(5.)).on_mouse_move(|_, _, _| {}))
+                .child(div().size(px(5.)).on_mouse_move(|_, _, _| {}))
+                .into_any_element()
+        });
+        assert_eq!(moves, ["handle", "handle"]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_follows_the_element_id_when_siblings_change(cx: &mut TestAppContext) {
+        let heard = HeardMoves::default();
+        let render_heard = heard.clone();
+        let moves = drag_outside_across_redraws(cx, &heard, move |redraws| {
+            let first = capturing_canvas("first", Some("first"), &render_heard);
+            let second = capturing_canvas("second", Some("second"), &render_heard);
+            match redraws {
+                0 => div().children([first, second]),
+                1 => div().children([second, first]),
+                _ => div().child(first),
+            }
+            .into_any_element()
+        });
+        assert_eq!(moves, ["first", "first"]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_is_not_handed_to_an_anonymous_sibling(cx: &mut TestAppContext) {
+        // The captured canvas is the first one in the initial frame.
+        let frames: [[&[&'static str]; 3]; 2] = [
+            [&["captured", "other"], &["other"], &["other"]],
+            [&["captured"], &["other", "captured"], &["other"]],
+        ];
+        for frames in frames {
+            let heard = HeardMoves::default();
+            let render_heard = heard.clone();
+            let moves = drag_outside_across_redraws(cx, &heard, move |redraws| {
+                div()
+                    .children(
+                        frames[redraws]
+                            .iter()
+                            .map(|name| capturing_canvas(name, None, &render_heard)),
+                    )
+                    .into_any_element()
+            });
+            assert_eq!(moves, Vec::<&str>::new(), "{frames:?}");
+        }
+    }
 }
 
 #[cfg(all(test, any(feature = "inspector", debug_assertions)))]
@@ -24198,6 +24840,65 @@ mod inspector_tests {
         DivInspectorState, InspectorElementId, MouseDownEvent, ScrollDelta, ScrollEvent,
         StyleRefinement, TestAppContext, div,
     };
+
+    #[gpui::test]
+    fn picking_again_reuses_cached_views_in_the_inspector(cx: &mut TestAppContext) {
+        struct Pickable;
+
+        impl Render for Pickable {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("pickable").size_full()
+            }
+        }
+
+        struct CachedPane {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for CachedPane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size(px(10.)).bg(crate::red())
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let pane = cx.new(|_| CachedPane {
+            renders: renders.clone(),
+        });
+        cx.update(|cx| {
+            cx.set_inspector_renderer(Box::new(move |_, _, _| {
+                AnyView::from(pane.clone())
+                    .cached(StyleRefinement::default().size(px(10.)))
+                    .into_any_element()
+            }));
+        });
+        let (_, mut cx) = cx.add_window_view(|window, cx| {
+            window.toggle_inspector(cx);
+            Pickable
+        });
+        cx.run_until_parked();
+
+        // Pick an element, so that the pane is recorded while nothing is being picked.
+        cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+        cx.update(|window, cx| {
+            assert!(!window.is_inspector_picking(cx));
+            window.draw(cx);
+            window.draw(cx);
+            let rendered = renders.get();
+
+            let inspector = window.inspector.clone().unwrap();
+            inspector.update(cx, |inspector, _| inspector.start_picking());
+            window.draw(cx);
+            assert_eq!(renders.get(), rendered);
+            let quads = &window.rendered_frame.scene.quads;
+            assert!(
+                quads
+                    .iter()
+                    .any(|quad| quad.background == crate::red().into())
+            );
+        });
+    }
 
     #[gpui::test]
     fn inspector_only_tracks_its_open_window(cx: &mut TestAppContext) {

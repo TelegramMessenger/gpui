@@ -8,6 +8,15 @@ To omit the built-in decoder, disable default features on both crates, retaining
 
 To install a custom decoder, pass an `Arc<dyn ImageDecoder>` to `Application::with_image_decoder`. Your decoder must enforce `ImageDecodeLimits` before allocating frames and return an error for invalid data in a recognized format.
 
+For animations, return `RenderImage::from_animation` with a closure that starts decoding from the first frame. It keeps the frames if they fit in `max_retained_animation_bytes` and otherwise decodes them during playback. Here `MyFrames` is your iterator over `anyhow::Result<ImageFrame>`, which must reject frames over `max_frame_bytes`:
+
+```rust
+let bytes = Arc::<[u8]>::from(bytes);
+RenderImage::from_animation(limits.max_retained_animation_bytes, move || {
+    MyFrames::new(bytes.clone(), limits.max_frame_bytes)
+})
+```
+
 The `format` argument to `ImageDecoder::decode` determines how to handle unrecognized input:
 
 - `None`: Identify the format from the bytes. For local, remote and embedded resources, return `Ok(None)` if you don't recognize the bytes so GPUI can try SVG.

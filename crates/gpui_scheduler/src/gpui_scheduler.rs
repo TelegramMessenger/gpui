@@ -14,6 +14,7 @@ mod test_clock;
 mod test_scheduler;
 #[cfg(test)]
 mod tests;
+mod yielding;
 
 #[cfg(feature = "test-support")]
 pub use async_task::Builder as RunnableBuilder;
@@ -42,6 +43,7 @@ pub use task_inspection::{TaskId, TaskSnapshot, TaskStatus};
 pub use test_clock::TestClock;
 #[cfg(any(test, feature = "test-support"))]
 pub use test_scheduler::{SharedRng, TestDriver, TestRuntime, TestScheduler, TestSchedulerConfig};
+pub use yielding::{Cooperative, yield_now};
 
 use futures::channel::oneshot;
 use std::{
@@ -374,7 +376,7 @@ fn cancel_or_wake_after_dedicated_thread_panics() {
         }
 
         fn clock(&self) -> Arc<dyn Clock> {
-            unreachable!()
+            Arc::new(TestClock::new())
         }
 
         fn start_dedicated_session(

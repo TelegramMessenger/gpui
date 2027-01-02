@@ -8,7 +8,7 @@ use gpui::{
 };
 #[cfg(not(target_family = "wasm"))]
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::{ops::Deref, sync::Arc};
 #[cfg(not(target_family = "wasm"))]
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -699,13 +699,13 @@ impl WgpuAtlasTextures {
                 && kind == AtlasTextureKind::Polychrome
                 && size == HALF_WIDTH_ATLAS_SIZE
             {
-                self.reserved.take()
+                self.reserved.take().map(OwnedTexture)
             } else {
                 None
             }
         }) {
             Some(texture) => texture,
-            None => self.create_texture(size, format)?,
+            None => OwnedTexture(self.create_texture(size, format)?),
         };
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1443,9 +1443,30 @@ struct WgpuAtlasTexture {
     /// The frame that it was added for.
     created_in: u64,
     byte_size: usize,
-    texture: wgpu::Texture,
+    texture: OwnedTexture,
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
+}
+
+struct OwnedTexture(wgpu::Texture);
+
+impl Deref for OwnedTexture {
+    type Target = wgpu::Texture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for OwnedTexture {
+    fn drop(&mut self) {
+        // On WebGPU, wgpu leaves a dropped texture to the JavaScript garbage collector,
+        // which doesn't know how much GPU memory the texture holds.
+        // See https://github.com/gfx-rs/wgpu/issues/4092. Remove this once
+        // https://github.com/gfx-rs/wgpu/pull/11527 ships.
+        #[cfg(target_family = "wasm")]
+        self.0.destroy();
+    }
 }
 
 impl WgpuAtlasTexture {
@@ -2244,7 +2265,7 @@ mod tests {
         assert!(reserved().is_none());
         let state = atlas.state.borrow();
         assert_eq!(
-            state.backend.storage.get(tile.texture_id).unwrap().texture,
+            *state.backend.storage.get(tile.texture_id).unwrap().texture,
             texture
         );
         Ok(())

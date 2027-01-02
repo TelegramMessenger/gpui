@@ -1,0 +1,1 @@
+gpui: Add `Window::request_animation_frame_at`, which redraws the current view at a given time. Elements that know when they change next can use it instead of a timer task, and the window stays idle until then.

@@ -1,9 +1,9 @@
 use bench_metrics::{BenchMeasurement, CountingAllocator, MetricReport};
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use futures::FutureExt;
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use futures::{FutureExt, StreamExt, stream};
 use gpui_scheduler::{
     Clock, DedicatedExecutor, DedicatedOptions, Instant, LocalSession, Priority, Runnable,
-    RunnableMeta, Scheduler, SystemTime, Timer, WakeStatus,
+    RunnableMeta, Scheduler, SystemTime, Timer, WakeStatus, yield_now,
 };
 use std::{
     cell::Cell,
@@ -426,6 +426,82 @@ fn bench_coalesced(c: &mut Criterion<BenchMeasurement>) {
     group.finish();
 }
 
+/// What the ways to yield add to a loop whose items cost next to nothing.
+///
+/// Each iteration is one turn that handles [`YIELDING_ITEMS`] items without
+/// using up its budget, except in `every_item`, where each item takes a turn.
+fn bench_yielding(c: &mut Criterion<BenchMeasurement>) {
+    const YIELDING_ITEMS: u64 = 1000;
+    const NEVER_DUE: Duration = Duration::from_secs(3600);
+
+    let mut group = c.benchmark_group("yielding");
+    group.warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(2));
+    group.throughput(Throughput::Elements(YIELDING_ITEMS));
+
+    for name in ["unchecked", "yield_if_needed", "cooperative", "every_item"] {
+        let session = LocalSession::new(BenchScheduler::new(), |_| {});
+        let executor = session.executor();
+        let handled = Rc::new(Cell::new(0u64));
+        let handle = {
+            let handled = handled.clone();
+            move |item: u64| handled.set(handled.get() + black_box(item))
+        };
+        let _task = executor.spawn({
+            let executor = executor.clone();
+            async move {
+                let mut items = stream::repeat(1);
+                let mut cooperative = executor.cooperative(stream::repeat(1), NEVER_DUE);
+                loop {
+                    for _ in 0..YIELDING_ITEMS {
+                        let item = match name {
+                            "unchecked" => items.next().await,
+                            "yield_if_needed" => {
+                                executor.yield_if_needed(NEVER_DUE).await;
+                                items.next().await
+                            }
+                            "cooperative" => cooperative.next().await,
+                            "every_item" => {
+                                executor.yield_if_needed(Duration::ZERO).await;
+                                items.next().await
+                            }
+                            _ => unreachable!(),
+                        };
+                        handle(item.unwrap());
+                    }
+                    if name != "every_item" {
+                        yield_now().await;
+                    }
+                }
+            }
+        });
+        let turns = if name == "every_item" {
+            YIELDING_ITEMS
+        } else {
+            1
+        };
+        // The first turn of `every_item` ends before its first item.
+        if name == "every_item" {
+            session.turn();
+        }
+
+        let report = MetricReport::new();
+        group.bench_function(name, |b| {
+            report.iter(b, || {
+                let before = handled.get();
+                for _ in 0..turns {
+                    session.turn();
+                }
+                assert_eq!(handled.get(), before + YIELDING_ITEMS);
+            });
+        });
+        println!("yielding/{name}:");
+        report.print("  ");
+    }
+
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default()
@@ -433,6 +509,7 @@ criterion_group! {
     targets = bench_spawn_and_finish,
         bench_wake_and_poll,
         bench_self_wake,
+        bench_yielding,
         bench_cross_thread_wake,
         bench_coalesced
 }

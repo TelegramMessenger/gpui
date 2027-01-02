@@ -1070,10 +1070,8 @@ pub(crate) struct ExternalDrag {
     pointer_left: bool,
 }
 
-/// The most repeats of a held key in a second.
-const MAX_REPEAT_RATE: i32 = 1000;
-
 pub(crate) struct KeyRepeat {
+    /// `None` if the compositor turned key repeat off.
     interval: Option<Duration>,
     delay: Duration,
     current_id: u64,
@@ -1098,6 +1096,26 @@ impl KeyRepeat {
     fn interval_for(&self, id: u64) -> Option<Duration> {
         self.interval
             .filter(|_| id == self.current_id && self.current_keycode.is_some())
+    }
+}
+
+impl KeyRepeat {
+    /// Applies the repeats per second and the delay in milliseconds from the compositor.
+    fn set_info(&mut self, rate: i32, delay: i32) {
+        // The protocol forbids negative values.
+        let (Ok(rate), Ok(delay)) = (u32::try_from(rate), u64::try_from(delay)) else {
+            log::warn!("Ignoring invalid key repeat info: rate {rate}, delay {delay}");
+            return;
+        };
+        // An interval that rounds down to zero would keep the event loop busy.
+        self.interval = Duration::from_secs(1)
+            .checked_div(rate)
+            .map(|interval| interval.max(Duration::from_millis(1)));
+        self.delay = Duration::from_millis(delay);
+        if self.interval.is_none() {
+            // Repeats can be turned on again before the old timer fires.
+            self.current_keycode = None;
+        }
     }
 }
 
@@ -3362,14 +3380,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         }
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.repeat.interval = Duration::from_secs(1)
-                    .checked_div(rate.clamp(0, MAX_REPEAT_RATE) as u32)
-                    .filter(|interval| !interval.is_zero());
-                state.repeat.delay = Duration::from_millis(delay.max(0) as u64);
-                if state.repeat.interval.is_none() {
-                    // Повтор могут включить снова ещё до срабатывания старого таймера.
-                    state.repeat.current_keycode = None;
-                }
+                state.repeat.set_info(rate, delay);
             }
             wl_keyboard::Event::Keymap {
                 format: WEnum::Value(format),
@@ -11486,21 +11497,26 @@ mod tests {
     }
 
     #[test]
-    fn a_key_repeats_at_most_a_thousand_times_a_second() {
-        let client = TestClient::connect();
-        let keyboard = client.enable_keyboard();
-        for (rate, expected) in [
-            (25, Some(Duration::from_millis(40))),
-            (1_000, Some(Duration::from_millis(1))),
-            (1_000_000, Some(Duration::from_millis(1))),
-            (i32::MAX, Some(Duration::from_millis(1))),
-            (0, None),
-            (-5, None),
-            (i32::MIN, None),
-        ] {
-            client.send(&keyboard, wl_keyboard::Event::RepeatInfo { rate, delay: 0 });
-            assert_eq!(client.state().repeat.interval, expected, "rate {rate}");
+    fn repeat_info_never_gives_a_zero_interval() {
+        let mut repeat = KeyRepeat {
+            composed: None,
+            interval: None,
+            delay: Duration::ZERO,
+            current_id: 0,
+            current_keycode: None,
+        };
+        let mut set_info = |rate, delay| {
+            repeat.set_info(rate, delay);
+            (repeat.interval, repeat.delay.as_millis())
+        };
+        assert_eq!(set_info(25, 600), (Some(Duration::from_millis(40)), 600));
+        for (rate, delay) in [(-1, 600), (i32::MIN, 600), (25, -1)] {
+            let previous = (Some(Duration::from_millis(40)), 600);
+            assert_eq!(set_info(rate, delay), previous, "{rate}, {delay}");
         }
+        let fastest = Some(Duration::from_millis(1));
+        assert_eq!(set_info(i32::MAX, 0), (fastest, 0));
+        assert_eq!(set_info(0, 300), (None, 300));
     }
 
     #[test]

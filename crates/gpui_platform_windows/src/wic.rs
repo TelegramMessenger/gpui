@@ -385,6 +385,7 @@ pub(crate) fn decode_first_frame(bytes: &[u8], limits: ImageDecodeLimits) -> Res
     let ImageDecodeLimits {
         max_image_bytes,
         max_frame_bytes,
+        max_retained_animation_bytes: _,
     } = limits;
     ensure!(
         !bytes.is_empty()
@@ -674,12 +675,14 @@ mod tests {
         let tight_limits = ImageDecodeLimits {
             max_image_bytes: 43,
             max_frame_bytes: 43,
+            ..Default::default()
         };
         assert!(encode_dib(&valid, tight_limits).is_err());
 
         let exact_limits = ImageDecodeLimits {
             max_image_bytes: 44,
             max_frame_bytes: 44,
+            ..Default::default()
         };
         let dib = encode_dib(&valid, exact_limits).unwrap();
         assert_eq!(dib.len(), 44);

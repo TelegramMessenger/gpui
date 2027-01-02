@@ -5,7 +5,7 @@
 //! `paint_operations`, `dispatch_nodes`, `element_states`, `layout_scopes`) live directly
 //! on [`FrameRecord`]; rare lanes (`line_layouts`, `tooltip_requests`, `deferred_draws`,
 //! `input_handlers`, `cursor_styles`, `tab_stops`, `painted_images`,
-//! `window_control_hitboxes`, `native_view_hitboxes`, `debug_bounds`) live in
+//! `window_control_hitboxes`, `native_view_hitboxes`, `timed_redraws`, `debug_bounds`) live in
 //! [`FxHashMap`]s so empty views pay zero bytes and absent lanes skip in O(1).
 
 #[cfg(any(test, feature = "inspector", debug_assertions))]
@@ -30,6 +30,7 @@ use crate::{
 };
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
 use crate::{Bounds, Pixels};
+use gpui_scheduler::Instant;
 use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
 
 type SparseMap<V> = FxHashMap<FrameRecordId, V>;
@@ -160,6 +161,7 @@ struct SparseMapRetention {
     painted_images: BufferRetention,
     window_control_hitboxes: BufferRetention,
     native_view_hitboxes: BufferRetention,
+    timed_redraws: BufferRetention,
     outer_groups: BufferRetention,
     drag_over_hover: BufferRetention,
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -281,6 +283,13 @@ struct RecordedLineLayouts {
 pub(crate) enum PaintChild {
     Still(FrameRecordId),
     Scrolled(FrameRecordId, ScaledPixels, ScaledPixels, ScaledPixels),
+}
+
+/// A redraw that an element asked for with [`super::Window::request_animation_frame_at`].
+struct TimedRedraw {
+    at: Instant,
+    /// The view to draw again, or `None` for the whole window.
+    view: Option<EntityId>,
 }
 
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
@@ -571,6 +580,7 @@ pub(crate) struct FrameRecordsCheckpoint {
     tooltip_requests: usize,
     deferred_draws: usize,
     native_view_hitboxes: usize,
+    timed_redraws: usize,
     allocated_in_tx: usize,
     reused_in_tx: usize,
     touched_states_in_tx: usize,
@@ -621,6 +631,7 @@ pub(crate) struct FrameRecords {
     root_painted_images_retention: BufferRetention,
     window_control_hitboxes: SparseMap<SmallVec<[(u32, (WindowControlArea, HitboxId)); 1]>>,
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
+    timed_redraws: SparseMap<SmallVec<[TimedRedraw; 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     drag_over_hover: SparseMap<DragOverHoverBindings>,
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -668,6 +679,7 @@ impl Default for FrameRecords {
             root_painted_images_retention: BufferRetention::default(),
             window_control_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
+            timed_redraws: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
             drag_over_hover: SparseMap::with_hasher(FxBuildHasher),
             #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -1131,6 +1143,10 @@ impl FrameRecords {
             &mut self.sparse_retention.native_view_hitboxes,
         );
         shrink_sparse_map(
+            &mut self.timed_redraws,
+            &mut self.sparse_retention.timed_redraws,
+        );
+        shrink_sparse_map(
             &mut self.outer_groups,
             &mut self.sparse_retention.outer_groups,
         );
@@ -1251,6 +1267,9 @@ impl FrameRecords {
         }
         if !self.native_view_hitboxes.is_empty() {
             self.native_view_hitboxes.remove(&id);
+        }
+        if !self.timed_redraws.is_empty() {
+            self.timed_redraws.remove(&id);
         }
         self.clear_paint_sparse_lanes(id);
 
@@ -1495,6 +1514,43 @@ impl FrameRecords {
             .push((after, (area, hitbox)));
     }
 
+    pub(crate) fn push_timed_redraw(&mut self, at: Instant, view: Option<EntityId>) {
+        let redraws = Self::sparse_entry(&mut self.timed_redraws, self.current);
+        if !redraws
+            .iter()
+            .any(|redraw| redraw.view == view && redraw.at <= at)
+        {
+            redraws.push(TimedRedraw { at, view });
+        }
+    }
+
+    /// When the rendered frame first needs a redraw. Call this between frames, when no records of
+    /// an earlier frame are left.
+    pub(crate) fn next_timed_redraw(&self) -> Option<Instant> {
+        self.timed_redraws
+            .values()
+            .flatten()
+            .map(|redraw| redraw.at)
+            .min()
+    }
+
+    /// Takes the redraws that are due by `now`, as the view to draw again or `None` for the whole
+    /// window.
+    pub(crate) fn take_due_redraws(&mut self, now: Instant) -> Vec<Option<EntityId>> {
+        let mut due = Vec::new();
+        self.timed_redraws.retain(|_, redraws| {
+            redraws.retain(|redraw| {
+                let is_due = redraw.at <= now;
+                if is_due {
+                    due.push(redraw.view);
+                }
+                !is_due
+            });
+            !redraws.is_empty()
+        });
+        due
+    }
+
     #[inline]
     pub(crate) fn push_layout_scope(&mut self, scope: PathHash) {
         self.records[self.current].layout_scopes.push(scope);
@@ -1716,6 +1772,7 @@ impl FrameRecords {
                 .native_view_hitboxes
                 .get(&record_id)
                 .map_or(0, |v| v.len()),
+            timed_redraws: self.timed_redraws.get(&record_id).map_or(0, |v| v.len()),
             allocated_in_tx: self.allocated_in_tx.len(),
             reused_in_tx: self.reused_in_tx.len(),
             touched_states_in_tx: self.touched_states_in_tx.len(),
@@ -1786,6 +1843,12 @@ impl FrameRecords {
             natives.truncate(checkpoint.native_view_hitboxes);
             if natives.is_empty() {
                 self.native_view_hitboxes.remove(&record_id);
+            }
+        }
+        if let Some(redraws) = self.timed_redraws.get_mut(&record_id) {
+            redraws.truncate(checkpoint.timed_redraws);
+            if redraws.is_empty() {
+                self.timed_redraws.remove(&record_id);
             }
         }
 
@@ -2343,6 +2406,7 @@ impl FrameRecords {
                 + self.painted_images.len()
                 + self.window_control_hitboxes.len()
                 + self.native_view_hitboxes.len()
+                + self.timed_redraws.len()
                 + self.outer_groups.len()
                 + self.drag_over_hover.len(),
             sparse_transient_capacity: self.line_layouts.capacity()
@@ -2354,6 +2418,7 @@ impl FrameRecords {
                 + self.painted_images.capacity()
                 + self.window_control_hitboxes.capacity()
                 + self.native_view_hitboxes.capacity()
+                + self.timed_redraws.capacity()
                 + self.outer_groups.capacity()
                 + self.drag_over_hover.capacity(),
             pool_len: self.record_pool.len() + usize::from(self.root_pool.is_some()),

@@ -85,8 +85,9 @@ impl Image {
 #[cfg(all(test, feature = "image"))]
 mod image_tests {
     use super::*;
+    use crate::assets::{DrawId, PlaybackMode};
     use crate::{DefaultImageDecoder, ImageDecodeLimits, ImageDecoder};
-    use crate::{NoopTextSystem, size};
+    use crate::{NoopTextSystem, TestAppContext, WindowId, size};
     use anyhow::Context as _;
     use image::{DynamicImage, RgbaImage};
     use std::io::Cursor;
@@ -182,6 +183,7 @@ mod image_tests {
         let limits = ImageDecodeLimits {
             max_image_bytes,
             max_frame_bytes,
+            ..ImageDecodeLimits::default()
         };
         DefaultImageDecoder
             .decode(bytes, None, limits)?
@@ -201,7 +203,7 @@ mod image_tests {
         let bytes = include_bytes!("../../examples/image/exif-orientation-rotate-180.jpg");
 
         let image = decode(bytes, 2048, 0).expect("image at the limit should decode");
-        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.retained_frames().len(), 1);
         assert_too_large(decode(bytes, 2047, 0));
     }
 
@@ -226,7 +228,7 @@ mod image_tests {
 
         // A still image ignores the frame limit, whatever its value.
         let image = decode(&bytes, 16, 0).expect("image at the limit should decode");
-        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.retained_frames().len(), 1);
         assert_too_large(decode(&bytes, 15, u64::MAX));
     }
 
@@ -268,7 +270,7 @@ mod image_tests {
         // The limit applies to one 1x1 frame, not to the two frames together. An animation
         // ignores the limit for still images, whatever its value.
         let image = decode(ANIMATED_WEBP, 0, 4).expect("frames at the limit should decode");
-        assert_eq!(image.frame_count(), 2);
+        assert_eq!(image.retained_frames().len(), 2);
         assert_too_large(decode(ANIMATED_WEBP, u64::MAX, 3));
     }
 
@@ -276,14 +278,122 @@ mod image_tests {
     fn test_gif_over_limit_is_rejected() {
         let full_frame = gif_with_canvas(1, 1);
         let image = decode(&full_frame, 0, 4).expect("frame at the limit should decode");
-        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.retained_frames().len(), 1);
         assert_too_large(decode(&full_frame, 0, 3));
 
         // The decoder composites a frame that is smaller than the canvas into a third buffer.
         let partial_frame = gif_with_canvas(2, 2);
         let image = decode(&partial_frame, 0, 16).expect("canvas at the limit should decode");
-        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.retained_frames().len(), 1);
         assert_too_large(decode(&partial_frame, 0, 15));
+    }
+
+    /// A GIF whose 1x1 frames are each composited onto a canvas of the given size.
+    fn animated_gif(width: u16, height: u16, frame_count: usize) -> Vec<u8> {
+        let mut bytes = gif_with_canvas(width, height);
+        let trailer = bytes.pop().unwrap();
+        let frame = bytes.split_off(19);
+        for _ in 0..frame_count {
+            bytes.extend_from_slice(&frame);
+        }
+        bytes.push(trailer);
+        bytes
+    }
+
+    #[test]
+    fn test_gif_with_an_invalid_block_keeps_the_frames_before_it() {
+        let mut bytes = animated_gif(1, 1, 2);
+        bytes.pop();
+        bytes.extend_from_slice(&[0x99; 8]);
+
+        let image = decode(&bytes, 0, 4).expect("valid frames should decode");
+        assert_eq!(image.retained_frames().len(), 2);
+    }
+
+    fn decode_retaining(bytes: &[u8], max_retained_animation_bytes: u64) -> Result<RenderImage> {
+        let limits = ImageDecodeLimits {
+            max_retained_animation_bytes,
+            ..ImageDecodeLimits::default()
+        };
+        DefaultImageDecoder
+            .decode(bytes, None, limits)?
+            .context("unrecognized test image")
+    }
+
+    #[test]
+    fn test_large_animations_retain_only_their_first_frame() {
+        for (bytes, frame_bytes, frame_count) in [
+            (animated_gif(16, 16, 100), 1024, 100),
+            (ANIMATED_WEBP.to_vec(), 4, 2),
+        ] {
+            let total = frame_bytes * frame_count as u64;
+            let image = decode_retaining(&bytes, total).unwrap();
+            assert_eq!(image.retained_frames().len(), frame_count);
+            assert!(image.is_animated());
+
+            let image = decode_retaining(&bytes, total - 1).unwrap();
+            assert_eq!(image.retained_frames().len(), 1);
+            assert!(image.is_animated());
+        }
+    }
+
+    #[crate::test]
+    fn test_streamed_playback_matches_the_retained_frames(cx: &mut TestAppContext) {
+        let mut gif = Vec::new();
+        image::codecs::gif::GifEncoder::new(&mut gif)
+            .encode_frames((0..6).map(|index| {
+                image::Frame::from_parts(
+                    RgbaImage::from_pixel(2, 2, image::Rgba([index * 40, 0, 0, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(50 + u32::from(index) * 10, 1),
+                )
+            }))
+            .unwrap();
+        for bytes in [&gif, ANIMATED_WEBP] {
+            let retained = decode_retaining(bytes, u64::MAX).unwrap();
+            let streamed = decode_retaining(bytes, 0).unwrap();
+            let stream = streamed.stream().unwrap();
+            let frame_count = retained.retained_frames().len();
+            assert!(frame_count > 1);
+
+            let mut draw = 0;
+            let mut advance = || {
+                draw += 1;
+                let draw = DrawId {
+                    window: WindowId::from(1),
+                    frame: draw,
+                };
+                let frame = stream
+                    .advance(PlaybackMode::Playing, draw, &cx.executor())
+                    .frame;
+                cx.run_until_parked();
+                frame
+            };
+            assert!(advance().is_none());
+            for index in (0..frame_count).chain(0..frame_count) {
+                let shown = advance().unwrap();
+                assert_eq!(shown.index, index);
+                assert_eq!(Some(shown.frame.as_bytes()), retained.as_bytes(index));
+                assert_eq!(shown.frame.delay, retained.frame_duration(index));
+                cx.advance_clock(shown.frame.delay);
+            }
+        }
+    }
+
+    #[test]
+    fn test_still_images_ignore_the_retained_animation_limit() {
+        for bytes in [
+            gif_with_canvas(2, 2),
+            encode_image(
+                DynamicImage::ImageRgba8(RgbaImage::new(2, 2)),
+                image::ImageFormat::WebP,
+            ),
+        ] {
+            let image = decode_retaining(&bytes, 0).unwrap();
+            assert_eq!(image.retained_frames().len(), 1);
+            assert!(!image.is_animated());
+        }
     }
 
     #[test]
@@ -297,7 +407,7 @@ mod image_tests {
 
         // The 1x1 canvas always fits, so the limit applies to the 36-byte frame.
         let image = decode(&bytes, 0, 36).expect("frame at the limit should decode");
-        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.retained_frames().len(), 1);
         assert_too_large(decode(&bytes, 0, 35));
     }
 
@@ -324,7 +434,7 @@ mod image_tests {
             .expect("decoding should finish")
             .expect("the frame before the stray byte should decode");
 
-        assert_eq!(image.frame_count(), 1);
+        assert_eq!(image.retained_frames().len(), 1);
     }
 
     #[test]
@@ -343,7 +453,7 @@ mod image_tests {
         bytes.extend_from_slice(trailer);
 
         let image = decode(&bytes, 0, 4).expect("readable frames should decode");
-        assert_eq!(image.frame_count(), 100);
+        assert_eq!(image.retained_frames().len(), 100);
     }
 
     #[test]
@@ -379,11 +489,23 @@ mod image_tests {
     }
 
     #[test]
+    fn test_animated_webp_decodes_the_same_with_an_alpha_channel() {
+        let mut with_alpha = ANIMATED_WEBP.to_vec();
+        // The alpha flag in the VP8X header makes the decoder output RGBA instead of RGB.
+        with_alpha[20] |= 0x10;
+        let [opaque, with_alpha] = [ANIMATED_WEBP, &with_alpha].map(|bytes| {
+            let image = decode(bytes, 0, 4).unwrap();
+            [0, 1].map(|index| image.as_bytes(index).unwrap().to_vec())
+        });
+        assert_eq!(opaque, with_alpha);
+    }
+
+    #[test]
     fn test_animated_webp_image_to_image_data_decodes_frames() {
         let image = Image::from_bytes(ImageFormat::WEBP, ANIMATED_WEBP.to_vec());
         let render_image = image.to_image_data(svg_renderer()).unwrap();
 
-        assert_eq!(render_image.frame_count(), 2);
+        assert_eq!(render_image.retained_frames().len(), 2);
         assert_eq!(render_image.size(0), size(1.into(), 1.into()));
         let [blue, _, red, _] = render_image.as_bytes(0).unwrap() else {
             panic!("expected one pixel")

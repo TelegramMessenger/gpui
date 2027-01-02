@@ -6,8 +6,10 @@ use crate::{
     local_session::{
         Cancelled, PanicTarget, SessionHandle, SessionSeed, SessionState, SessionTask,
     },
+    yielding::{Cooperative, YieldWhenDue},
 };
 use async_task::Runnable;
+use futures::Stream;
 use std::{
     future::Future,
     mem::DropGuard,
@@ -87,6 +89,36 @@ impl LocalExecutor {
         Task(TaskState::Session(self.session.spawn(future, dispatch)))
     }
 
+    /// Yields if the current task has run for at least `budget` without a break.
+    ///
+    /// The time starts at the first check after the task resumes, and later checks
+    /// in the same poll share it. Outside of this executor's tasks and
+    /// [`Self::block_on`], nothing is measured and this never yields.
+    ///
+    /// After yielding, the task continues without checking again, so that it makes
+    /// progress even with [`Duration::ZERO`], which yields at every check. In a
+    /// `block_on`, yielding doesn't give this executor's other tasks a turn.
+    ///
+    /// On a `TestScheduler`, this also yields at random.
+    ///
+    /// GPUI's `ForegroundExecutor::yield_if_needed` explains when to use this, with
+    /// examples.
+    pub fn yield_if_needed(&self, budget: Duration) -> impl Future<Output = ()> + use<> {
+        YieldWhenDue::new(self.clone(), budget)
+    }
+
+    /// Wraps `stream` to do [`Self::yield_if_needed`] with `budget` before each item.
+    ///
+    /// Only a loop that `await`s the items gives the thread back. To `select!` over
+    /// several streams, merge them and wrap the result instead of wrapping each.
+    pub fn cooperative<S: Stream + Unpin>(&self, stream: S, budget: Duration) -> Cooperative<S> {
+        Cooperative::new(stream, YieldWhenDue::new(self.clone(), budget))
+    }
+
+    pub(crate) fn session(&self) -> &SessionState {
+        &self.session
+    }
+
     /// Blocks the thread until the future completes. This session doesn't get
     /// turns meanwhile, so waiting for one of its own tasks deadlocks.
     #[cfg(not(target_family = "wasm"))]
@@ -157,12 +189,12 @@ impl LocalExecutor {
     }
 
     pub fn now(&self) -> Instant {
-        self.scheduler().clock().now()
+        self.session.clock().now()
     }
 
     /// Returns UTC wall-clock time, using the virtual clock in tests.
     pub fn utc_now(&self) -> SystemTime {
-        self.scheduler().clock().utc_now()
+        self.session.clock().utc_now()
     }
 }
 
@@ -503,7 +535,9 @@ impl DedicatedExecutor {
                     while session.turn() {}
                     match session.rearm_wake() {
                         crate::WakeStatus::Rearmed if !session.is_closed() => std::thread::park(),
-                        crate::WakeStatus::Rearmed | crate::WakeStatus::MoreWork => {}
+                        crate::WakeStatus::Rearmed
+                        | crate::WakeStatus::MoreWork
+                        | crate::WakeStatus::Yielded => {}
                     }
                 }
             }),

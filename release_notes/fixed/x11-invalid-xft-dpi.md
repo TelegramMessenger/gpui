@@ -1,2 +1,2 @@
-gpui_platform_linux: On X11, ignore invalid `Xft.dpi` values (zero, negative,
-non-finite, or subnormal) and fall back to RandR or `1.0`.
+gpui_platform_linux: On X11, ignore an `Xft.dpi` resource that isn't a positive
+number. `Xft.dpi: 0` gave windows a scale factor of zero.

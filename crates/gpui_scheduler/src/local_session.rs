@@ -13,14 +13,10 @@ pub(crate) use inbox::SessionHandle;
 pub use inbox::{NextIdleTurn, TurnKind, WakeStatus};
 pub(crate) use task::{Cancelled, PanicTarget, SessionTask};
 
-#[cfg(any(test, feature = "test-support"))]
-use crate::Clock;
-#[cfg(not(target_family = "wasm"))]
-use crate::Instant;
 use crate::{
-    LocalDispatch, LocalExecutor, RunnableMeta, Scheduler,
+    Clock, Instant, LocalDispatch, LocalExecutor, RunnableMeta, Scheduler,
     local_session::{
-        inbox::{DroppedTasks, Inbox, Next, PopKind, RearmOrWake, RearmWake},
+        inbox::{DroppedTasks, Inbox, Next, PopKind, RearmOrWake, RearmWake, YieldsTo},
         task::TaskHeader,
     },
 };
@@ -35,9 +31,14 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Duration,
 };
 #[cfg(not(target_family = "wasm"))]
-use std::{pin::Pin, task::Context, time::Duration};
+use std::{
+    future::poll_fn,
+    pin::{Pin, pin},
+    task::Context,
+};
 
 /// Identifies a [`LocalSession`] within the process.
 #[cfg_attr(
@@ -95,7 +96,8 @@ impl UnstartedSession<PerTurn> {
 
 impl UnstartedSession<Coalesced> {
     fn with_wake(wake: impl Fn() + Send + Sync + 'static) -> (SessionHandle, Self) {
-        Self::from_inbox(Inbox::with_wake(Lifetime::Work, wake))
+        // A dedicated thread has no event loop that a busy task could hold up.
+        Self::from_inbox(Inbox::with_wake(Lifetime::Work, YieldsTo::Queue, wake))
     }
 }
 
@@ -316,6 +318,17 @@ impl TaskList {
     }
 }
 
+/// Whether the session is polling a task or a future in `block_on`, and since when.
+#[derive(Clone, Copy)]
+enum CurrentPoll {
+    None,
+    /// Nothing has asked for the time of this poll yet.
+    Untimed,
+    Timed {
+        started: Instant,
+    },
+}
+
 /// The part of a session that its executors share.
 pub(crate) struct SessionState {
     #[cfg_attr(
@@ -324,10 +337,13 @@ pub(crate) struct SessionState {
     )]
     session_id: SessionId,
     scheduler: Arc<dyn Scheduler>,
+    clock: Arc<dyn Clock>,
     host: Box<dyn SessionHost>,
     inbox: Arc<Inbox>,
     closed: Cell<bool>,
     tasks: Cell<TaskList>,
+    /// The innermost poll, as polls nest in `block_on` and nested event loops.
+    current_poll: Cell<CurrentPoll>,
 }
 
 impl LocalSession<PerTurn> {
@@ -418,11 +434,18 @@ impl LocalSession<Coalesced> {
     /// [`LocalDispatch::WhenIdle`] work has no idle lane of its own here and its
     /// timeout is ignored. Turns take it at a low priority instead: while
     /// normal work is queued, it gets one turn for every few normal ones.
+    ///
+    /// A task that wakes itself while it is being polled yields to the event
+    /// loop: [`Self::turn`] doesn't take it again until [`Self::rearm_wake`]
+    /// returns [`WakeStatus::Yielded`], [`Self::rearm_or_wake`] or
+    /// [`Self::resume_yielded`] is called, or something else wakes the task.
+    /// Idle work waits for a few turns of a yielding normal task too, so turns
+    /// can run out with both of them queued.
     pub fn with_wake(
         scheduler: Arc<dyn Scheduler>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let inbox = Inbox::with_wake(Lifetime::Owner, wake);
+        let inbox = Inbox::with_wake(Lifetime::Owner, YieldsTo::EventLoop, wake);
         Self::from_inbox(SessionId::next(), scheduler, Box::new(ThreadHost), inbox)
     }
 
@@ -433,11 +456,19 @@ impl LocalSession<Coalesced> {
         }
     }
 
+    /// Lets turns take the tasks that yielded, for an event loop that has had a
+    /// pass and takes more turns without calling [`Self::rearm_wake`] or
+    /// [`Self::rearm_or_wake`] first.
+    pub fn resume_yielded(&self) {
+        self.0.inbox.resume_yielded();
+    }
+
     /// Re-arms a coalesced wake notification if no turns remain queued.
     pub fn rearm_wake(&self) -> WakeStatus {
         match self.0.inbox.rearm_wake(self.close_when_unused()) {
             RearmWake::Rearmed => WakeStatus::Rearmed,
             RearmWake::MoreWork => WakeStatus::MoreWork,
+            RearmWake::Yielded => WakeStatus::Yielded,
             RearmWake::Unused => {
                 self.close();
                 WakeStatus::Rearmed
@@ -466,11 +497,13 @@ impl<M: NotifyMode> LocalSession<M> {
         Self(
             Rc::new(SessionState {
                 session_id,
+                clock: scheduler.clock(),
                 scheduler,
                 host,
                 inbox,
                 closed: Cell::new(closed),
                 tasks: Cell::new(TaskList::new()),
+                current_poll: Cell::new(CurrentPoll::None),
             }),
             PhantomData,
         )
@@ -509,9 +542,11 @@ impl<M: NotifyMode> LocalSession<M> {
                 let task = DropGuard::new(task, |task| state.inbox.push(task));
                 let guard = around(task.metadata());
                 let task = DropGuard::dismiss(task);
+                let poll = state.enter_poll();
                 // SAFETY: `task` came out of `state`'s inbox, which only holds tasks spawned on
                 // that inbox, and those belong to `state`.
                 unsafe { task.run(&state) };
+                drop(poll);
                 drop(guard);
                 drop(state);
                 self.0.end_turn();
@@ -598,6 +633,10 @@ impl SessionState {
         &self.scheduler
     }
 
+    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
     pub(super) fn unwinds_panics(&self) -> bool {
         self.host.unwinds_panics()
     }
@@ -605,11 +644,43 @@ impl SessionState {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn block(
         &self,
-        future: Pin<&mut dyn Future<Output = ()>>,
+        mut future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) {
-        self.host
-            .block(self.scheduler.as_ref(), self.session_id, future, timeout);
+        let future = poll_fn(|cx| {
+            let _poll = self.enter_poll();
+            future.as_mut().poll(cx)
+        });
+        self.host.block(
+            self.scheduler.as_ref(),
+            self.session_id,
+            pin!(future),
+            timeout,
+        );
+    }
+
+    /// Starts a poll, which lasts until the guard drops. The poll around it then
+    /// continues, with its time still counting from its own start.
+    #[inline]
+    fn enter_poll(&self) -> impl Drop {
+        let outer = self.current_poll.replace(CurrentPoll::Untimed);
+        DropGuard::new(outer, |outer| self.current_poll.set(outer))
+    }
+
+    /// Returns how long the current poll has gone on, or `None` outside of this
+    /// session's polls. The first call in a poll starts the time.
+    pub(crate) fn poll_time(&self) -> Option<Duration> {
+        match self.current_poll.get() {
+            CurrentPoll::None => None,
+            CurrentPoll::Untimed => {
+                let started = self.clock.now();
+                self.current_poll.set(CurrentPoll::Timed { started });
+                Some(Duration::ZERO)
+            }
+            CurrentPoll::Timed { started } => {
+                Some(self.clock.now().saturating_duration_since(started))
+            }
+        }
     }
 
     pub(crate) fn handle(&self) -> SessionHandle {

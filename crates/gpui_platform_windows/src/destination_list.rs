@@ -20,7 +20,7 @@ use windows::{
 use gpui::{Action, BackgroundExecutor, MenuItem, SharedString, Task};
 use gpui_util::ResultExt;
 
-use crate::platform::encode_arguments;
+use crate::{platform::encode_arguments, util::ComApartment};
 
 #[derive(Default)]
 pub(crate) struct JumpList {
@@ -123,13 +123,12 @@ pub(crate) fn update_jump_list(
     recent_workspaces: &[SmallVec<[PathBuf; 2]>],
     dock_menus: &[SharedString],
 ) -> anyhow::Result<Vec<SmallVec<[PathBuf; 2]>>> {
-    let _apartment =
-        match crate::util::ComApartment::new(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
-        {
-            Ok(apartment) => Some(apartment),
-            Err(error) if error.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE => None,
-            Err(error) => return Err(error.into()),
-        };
+    let _apartment = match ComApartment::new(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
+    {
+        Ok(apartment) => Some(apartment),
+        Err(error) if error.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE => None,
+        Err(error) => return Err(error.into()),
+    };
     let (list, removed) = create_destination_list()?;
     fill_destination_list(&list, recent_workspaces, dock_menus, &removed)?;
     Ok(removed)
@@ -665,6 +664,24 @@ mod category_tests {
         let (result, accepted) = fill_fake_list(E_FAIL, smallvec![r"C:\code".into()]);
         assert!(result.is_err());
         assert!(accepted.is_empty(), "{accepted:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn jump_list_updates_on_a_thread_without_com() -> anyhow::Result<()> {
+        // The list belongs to this test executable, and is deleted again below.
+        let removed = std::thread::spawn(|| update_jump_list(&[], &["commit".into()]))
+            .join()
+            .unwrap()?;
+        assert!(removed.is_empty(), "{removed:?}");
+
+        let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
+        // SAFETY: COM is initialized on this thread.
+        unsafe {
+            let list: ICustomDestinationList =
+                CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
+            list.DeleteList(None)?;
+        }
         Ok(())
     }
 }

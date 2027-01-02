@@ -1105,7 +1105,22 @@ impl WindowResources {
         graphics: WindowGraphics,
     ) -> Result<Box<dyn PlatformWindow>> {
         let this = self.create_window(handle, &params, graphics)?;
-        self.registry.register(&this)?;
+        if let Err(error) = register_drag_drop(&this).and_then(|()| self.registry.register(&this)) {
+            // Nothing owns the HWND yet. Creation can also fail because it's already destroyed.
+            if !this.destroyed.get() {
+                // SAFETY: The HWND is live and belongs to this UI thread.
+                unsafe { DestroyWindow(this.hwnd) }.log_err();
+            }
+            return Err(error);
+        }
+        // Destroying the dialog enables its owner again, so disable it only once the dialog
+        // can't fail to open anymore.
+        if let Some(owner) = this.modal_owner {
+            // SAFETY: EnableWindow accepts any handle, and the owner belongs to this UI thread.
+            unsafe {
+                let _ = EnableWindow(owner, false);
+            }
+        }
         this.wake_vsync_if_shown();
 
         let show = if params.show && !params.focus {
@@ -1290,14 +1305,6 @@ impl WindowResources {
         let hwnd = creation_result?;
         let this = this.unwrap();
 
-        register_drag_drop(&this)?;
-        // Only WM_DESTROY enables the owner again, so wait until creation can't fail.
-        if let Some(owner) = modal_owner {
-            // SAFETY: Only a modal dialog disables its owner until WM_DESTROY.
-            unsafe {
-                let _ = EnableWindow(owner, false);
-            }
-        }
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
         let is_popup = params.kind == WindowKind::PopUp;
@@ -5871,6 +5878,104 @@ pub(crate) mod tests {
                 anyhow::ensure!(platform.window_for_test(standalone).is_some());
                 cx.foreground_executor().spawn(async {}).await;
                 anyhow::ensure!(weak.upgrade().is_none());
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_dialog_that_fails_to_open_leaves_its_owner_enabled() -> anyhow::Result<()> {
+        use super::{
+            GetClassNameW, HCBT_CREATEWND, HHOOK, HWND, IDropTarget, IsWindow, IsWindowEnabled,
+            LPARAM, LRESULT, Owned, RegisterDragDrop, SW_SHOWNA, SetActiveWindow,
+            SetWindowsHookExW, ShowWindow, WH_CBT, WINDOW_CLASS_NAME, WPARAM,
+            WindowsDragDropHandler,
+        };
+        use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+
+        thread_local! {
+            /// Registered for the dialog before GPUI can, which makes GPUI's registration fail.
+            /// Without one, the hook refuses to create the dialog.
+            static DROP_TARGET: RefCell<Option<IDropTarget>> = const { RefCell::new(None) };
+            static DIALOG: Cell<Option<HWND>> = const { Cell::new(None) };
+        }
+
+        unsafe extern "system" fn fail_dialog(
+            code: i32,
+            wparam: WPARAM,
+            _lparam: LPARAM,
+        ) -> LRESULT {
+            if code != HCBT_CREATEWND as i32 {
+                return LRESULT(0);
+            }
+            let hwnd = HWND(wparam.0 as _);
+            let mut class = [0; 64];
+            // SAFETY: HCBT_CREATEWND passes the HWND being created.
+            let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+            // SAFETY: The class name is a static, null-terminated string.
+            if class[..len] != *unsafe { WINDOW_CLASS_NAME.as_wide() } {
+                return LRESULT(0);
+            }
+            DIALOG.set(Some(hwnd));
+            DROP_TARGET.with_borrow(|target| match target {
+                // SAFETY: The new HWND belongs to this thread, which initialized OLE.
+                Some(target) => LRESULT(unsafe { RegisterDragDrop(hwnd, target) }.is_err() as _),
+                None => LRESULT(1),
+            })
+        }
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, owner, _| {
+                // SAFETY: The owner belongs to this UI thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(owner, SW_SHOWNA);
+                    let _ = SetActiveWindow(owner);
+                }
+                let drop_target: IDropTarget =
+                    WindowsDragDropHandler::new(platform.window_for_test(owner).unwrap()).into();
+                for drop_target in [None, Some(drop_target)] {
+                    let created = drop_target.is_some();
+                    DROP_TARGET.set(drop_target);
+                    DIALOG.set(None);
+                    // SAFETY: The hook only sees this thread and is removed when dropped.
+                    let hook: Owned<HHOOK> = unsafe {
+                        Owned::new(SetWindowsHookExW(
+                            WH_CBT,
+                            Some(fail_dialog),
+                            None,
+                            GetCurrentThreadId(),
+                        )?)
+                    };
+                    let options = WindowOptions {
+                        show: false,
+                        kind: WindowKind::Dialog,
+                        ..Default::default()
+                    };
+                    let opened = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await;
+                    drop(hook);
+                    DROP_TARGET.set(None);
+
+                    anyhow::ensure!(opened.is_err(), "the dialog opened, created: {created}");
+                    let dialog = DIALOG.get().context("the hook didn't see the dialog")?;
+                    // SAFETY: Both calls accept any handle.
+                    unsafe {
+                        anyhow::ensure!(
+                            !IsWindow(Some(dialog)).as_bool(),
+                            "the failed dialog's window leaked, created: {created}"
+                        );
+                        anyhow::ensure!(
+                            IsWindowEnabled(owner).as_bool(),
+                            "the owner stayed disabled, created: {created}"
+                        );
+                    }
+                }
                 Ok(())
             },
         )?

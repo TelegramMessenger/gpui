@@ -107,6 +107,17 @@ struct DepthTexture {
     persistent: bool,
 }
 
+impl Drop for DepthTexture {
+    fn drop(&mut self) {
+        // On WebGPU, wgpu leaves a dropped texture to the JavaScript garbage collector,
+        // so resizing a window would pile up depth textures.
+        // See https://github.com/gfx-rs/wgpu/issues/4092. Remove this once
+        // https://github.com/gfx-rs/wgpu/pull/11527 ships.
+        #[cfg(target_family = "wasm")]
+        self.texture.destroy();
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GammaParams {
@@ -2287,7 +2298,12 @@ impl SurfaceRenderer {
         let adapter_info = &self.core()?.adapter_info;
         Some(GpuSpecs {
             is_software_emulated: adapter_info.device_type == wgpu::DeviceType::Cpu,
-            has_half_floats: self.core()?.resources.device.features().contains(wgpu::Features::SHADER_F16),
+            has_half_floats: self
+                .core()?
+                .resources
+                .device
+                .features()
+                .contains(wgpu::Features::SHADER_F16),
             device_name: adapter_info.name.clone(),
             driver_name: adapter_info.driver.clone(),
             driver_info: adapter_info.driver_info.clone(),

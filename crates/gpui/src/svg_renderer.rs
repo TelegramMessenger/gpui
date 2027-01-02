@@ -1049,7 +1049,7 @@ mod tests {
                     .map_err(|error| error.to_string());
                 match (image, direct) {
                     (Ok(image), Ok(direct)) => {
-                        assert_eq!(image.frame_count(), 1);
+                        assert_eq!(image.retained_frame_count(), 1);
                         for frame in [0, 1] {
                             assert_eq!(image.size(frame), direct.size(frame));
                             assert_eq!(image.render_size(frame), direct.render_size(frame));
